@@ -236,7 +236,7 @@ let intelTimer = 0;           // 局势检查间隔
 let lastIntel = '';           // 上一次播报的类型
 let lastIntelAt = -99;        // 上一次播报的时间
 const TITLE = { name: '魏彦吾模拟器' };
-const GAME_VERSION = 'v2.7';
+const GAME_VERSION = 'v2.9';
 const FLAG_SPAWN_TIME = 15;   // 旗帜每 15 秒产一个单位
 const CAPTURE_SPEED = 30;     // 每秒占领进度
 const FLAG_COUNT = 10;        // 旗帜数量
@@ -865,7 +865,7 @@ function fire(a, b){
         stats.eLost++;
         // 击杀累计：每 15 个换 1 点升级
         playerKills++;
-        if (playerKills % 15 === 0){
+        if (playerKills % 10 === 0){
           upgradePoints[PLAYER]++;
           broadcast('【军情】累计歼敌 ' + playerKills + '，指挥点 +1', 'good');
           sfxUpgrade();
@@ -2128,11 +2128,6 @@ function drawUnit(u){
         ctx.save();
         ctx.translate(u.x, u.y);
         ctx.rotate(u.facing + Math.PI / 2);
-        // 先铺一层实心车体底，挡住地面纹理，不然地面会透上来
-        ctx.fillStyle = '#151b24';
-        ctx.beginPath();
-        ctx.roundRect(-62, -62, 124, 124, 14);
-        ctx.fill();
         ctx.globalCompositeOperation = 'multiply';
         ctx.drawImage(IMG.base, 0, 0, 1400, 1400, -66, -66, 132, 132);
         ctx.restore();
@@ -2773,6 +2768,8 @@ function draw(){
 
 // 结算画面：难度、敌方初始升级、画像、战损、时长、夺点
 function backBtnRect(){
+  const compact = H < 560;
+  if (compact) return { x: W / 2 - 100, y: H - 46, w: 200, h: 38 };
   return { x: W / 2 - 120, y: H - 108, w: 240, h: 50 };
 }
 
@@ -2784,11 +2781,18 @@ function toTitle(){
 }
 
 function drawResult(){
+  const compact = H < 560;
+  const rs = compact ? 0.6 : 1;   // 小屏整体缩小
+
   ctx.fillStyle = 'rgba(6,10,14,.86)';
   ctx.fillRect(0, 0, W, H);
 
+  ctx.save();
+  ctx.scale(rs, rs);
+  const VW = W / rs, VH = H / rs;
+
   const win = winner === PLAYER;
-  const cx = W / 2;
+  const cx = VW / 2;
 
   ctx.textAlign = 'center';
   ctx.textBaseline = 'alphabetic';
@@ -2797,20 +2801,20 @@ function drawResult(){
   ctx.fillStyle = win ? '#7dffb8' : '#ff5b5b';
   ctx.shadowColor = win ? 'rgba(125,255,184,.5)' : 'rgba(255,91,91,.5)';
   ctx.shadowBlur = 24;
-  ctx.fillText(win ? '胜利' : '失败', cx, H * 0.16);
+  ctx.fillText(win ? '胜利' : '失败', cx, VH * 0.16);
   ctx.shadowBlur = 0;
 
   ctx.font = '15px system-ui, "Microsoft YaHei", sans-serif';
   ctx.fillStyle = 'rgba(255,255,255,.62)';
-  ctx.fillText(win ? '切尔诺伯格移动城市已摧毁' : '龙门移动城市已摧毁', cx, H * 0.21);
+  ctx.fillText(win ? '切尔诺伯格移动城市已摧毁' : '龙门移动城市已摧毁', cx, VH * 0.21);
 
   // 立绘
   const even = difficulty - (difficulty % 2);
   const img = DIFF_IMGS[even];
-  const iw = Math.min(W * 0.20, 220);
+  const iw = Math.min(VW * 0.20, 220);
   const ih = iw * 1.25;
   const ix = cx - iw - 40;
-  const iy = H * 0.30;
+  const iy = VH * 0.30;
 
   ctx.save();
   ctx.beginPath();
@@ -2857,9 +2861,9 @@ function drawResult(){
   ];
 
   const lx = cx + 40;
-  const lw = Math.min(W * 0.42, 460);
+  const lw = Math.min(VW * 0.42, 460);
   const rowH = 34;
-  const ry = H * 0.30;
+  const ry = VH * 0.30;
 
   ctx.textAlign = 'left';
   for (let i = 0; i < rows.length; i++){
@@ -2936,9 +2940,11 @@ function drawResult(){
     ctx.textAlign = 'left';
   }
 
-  // 返回按钮
-  const b = backBtnRect();
-  const bhover = mouseX >= b.x && mouseX <= b.x + b.w && mouseY >= b.y && mouseY <= b.y + b.h;
+  // 返回按钮（坐标换算回虚拟尺寸）
+  const b0 = backBtnRect();
+  const b = { x: b0.x / rs, y: b0.y / rs, w: b0.w / rs, h: b0.h / rs };
+  const bmx = mouseX / rs, bmy = mouseY / rs;
+  const bhover = bmx >= b.x && bmx <= b.x + b.w && bmy >= b.y && bmy <= b.y + b.h;
   ctx.beginPath();
   ctx.roundRect(b.x, b.y, b.w, b.h, 6);
   ctx.fillStyle = bhover ? 'rgba(42,88,130,.95)' : 'rgba(22,40,60,.9)';
@@ -2950,7 +2956,9 @@ function drawResult(){
   ctx.textAlign = 'center';
   ctx.fillStyle = bhover ? '#ffffff' : '#cfe9ff';
   ctx.font = 'bold 17px system-ui, "Microsoft YaHei", sans-serif';
-  ctx.fillText('返回主菜单', b.x + b.w / 2, b.y + 32);
+  ctx.fillText('返回主菜单', b.x + b.w / 2, b.y + (compact ? 25 : 32));
+
+  ctx.restore();
 }
 
 // ---------------- 输入 ----------------
@@ -2965,8 +2973,8 @@ const GYRO = {
   has: false,
   beta: 0, gamma: 0,
   baseBeta: 0, baseGamma: 0,
-  deadZone: 2.5,
-  maxTilt: 10,
+  deadZone: 1.5,
+  maxTilt: 7,
   speed: 760,
 };
 
@@ -3094,10 +3102,6 @@ function touchTap(sp){
     }
     // 点地面 → 基地开过去
     for (const t of selBase){
-      if (t.speed <= 0){
-        broadcast('【提示】基地动力为 0，先升「基地动力」才能开动', 'warn');
-        continue;
-      }
       t.moveTo = { x: m.x, y: m.y };
     }
     // 点地面 → 兵走过去
