@@ -2341,9 +2341,7 @@ function drawHUD(){
     ctx.fillStyle = 'rgba(255,255,255,.35)';
     ctx.fillText('鼠标贴屏幕边缘滚地图  ·  点小地图瞬移  ·  旗子和基地都会产兵  ·  基地光环内射程更远、更抗打', 16, H - 20);
   } else {
-    ctx.fillStyle = 'rgba(255,255,255,.4)';
-    ctx.font = '11px system-ui, "Microsoft YaHei", sans-serif';
-    ctx.fillText('单指点选/移动 · 长拖框选 · 双指滚地图 · 倾斜手机滚屏', 16, H - 12);
+    // 手机端不显示按键提示：那是给电脑看的
   }
 
   drawUpgradePanel();
@@ -2454,28 +2452,35 @@ function isVisible(u){
 }
 
 // 战争迷雾：自己兵有小人视野，基地塔有一大圈视野
+let fogTick = 0;
 function drawFog(){
-  fogCtx.setTransform(DPR * FOG_SCALE, 0, 0, DPR * FOG_SCALE, 0, 0);
-  fogCtx.clearRect(0, 0, W, H);
-  fogCtx.fillStyle = 'rgba(4,6,10,0.82)';
-  fogCtx.fillRect(0, 0, W, H);
-  fogCtx.globalCompositeOperation = 'destination-out';
+  // 迷雾每 3 帧重画一次，画面照样贴上去
+  fogTick++;
+  const redraw = (fogTick % 3 === 0);
+  if (redraw){
+    fogCtx.setTransform(DPR * FOG_SCALE, 0, 0, DPR * FOG_SCALE, 0, 0);
+    fogCtx.clearRect(0, 0, W, H);
+    fogCtx.fillStyle = 'rgba(4,6,10,0.82)';
+    fogCtx.fillRect(0, 0, W, H);
+    fogCtx.globalCompositeOperation = 'destination-out';
 
-  for (const u of units){
-    if (u.team !== PLAYER || u.dead) continue;
-    const sx = u.x - camX, sy = u.y - camY;
-    const r = u.isTower ? 520 : 175;
-    if (sx < -r || sy < -r || sx > W + r || sy > H + r) continue;
-    const g = fogCtx.createRadialGradient(sx, sy, r * 0.6, sx, sy, r);
-    g.addColorStop(0, 'rgba(0,0,0,1)');
-    g.addColorStop(1, 'rgba(0,0,0,0)');
-    fogCtx.fillStyle = g;
-    fogCtx.beginPath();
-    fogCtx.arc(sx, sy, r, 0, Math.PI * 2);
-    fogCtx.fill();
+    for (const u of units){
+      if (u.team !== PLAYER || u.dead) continue;
+      const sx = u.x - camX, sy = u.y - camY;
+      const r = u.isTower ? 520 : 175;
+      if (sx < -r || sy < -r || sx > W + r || sy > H + r) continue;
+      const g = fogCtx.createRadialGradient(sx, sy, r * 0.6, sx, sy, r);
+      g.addColorStop(0, 'rgba(0,0,0,1)');
+      g.addColorStop(1, 'rgba(0,0,0,0)');
+      fogCtx.fillStyle = g;
+      fogCtx.beginPath();
+      fogCtx.arc(sx, sy, r, 0, Math.PI * 2);
+      fogCtx.fill();
+    }
+
+    fogCtx.globalCompositeOperation = 'source-over';
   }
 
-  fogCtx.globalCompositeOperation = 'source-over';
   ctx.drawImage(fogCvs, 0, 0, W, H);
 }
 
@@ -2945,9 +2950,9 @@ const GYRO = {
   has: false,
   beta: 0, gamma: 0,
   baseBeta: 0, baseGamma: 0,
-  deadZone: 6,
-  maxTilt: 22,
-  speed: 820,
+  deadZone: 3.5,
+  maxTilt: 12,
+  speed: 760,
 };
 
 function calibGyro(){
@@ -3218,6 +3223,8 @@ function minimapJump(sx, sy){
   camX = (sx - r.x) / r.w * WORLD_W - W / 2;
   camY = (sy - r.y) / r.h * WORLD_H - H / 2;
   clampCam();
+  // 点小地图顺手把重力基准复一下位，省得姿势歪了还得重新开局
+  calibGyro();
 }
 
 cvs.addEventListener('contextmenu', e => e.preventDefault());
