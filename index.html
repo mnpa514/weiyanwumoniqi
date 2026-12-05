@@ -31,12 +31,12 @@ const fogCtx = fogCvs.getContext('2d');
 const IMG = {};
 function loadImg(key, src){
   const img = new Image();
+  img.onload = () => { terrainCache = null; };   // 图加载完重建地形缓存
   img.src = src;
   IMG[key] = img;
 }
 loadImg('soldierP', 'assets/soldier_player.png');
 loadImg('soldierE', 'assets/soldier_enemy.png');
-loadImg('tower', 'assets/tower.png');
 loadImg('turret', 'assets/tower_turret.png');
 loadImg('base', 'assets/base_city.png');
 loadImg('flag', 'assets/flag.png');
@@ -230,13 +230,24 @@ const PLAYER = 0, ENEMY = 1;
 const BASE_PLAYER = { x: WORLD_W * 0.11, y: WORLD_H * 0.5 };
 const BASE_ENEMY = { x: WORLD_W * 0.89, y: WORLD_H * 0.5 };
 let animTime = 0;             // 全局动画时钟
-let gameState = 'title';      // title | playing
+let gameState = 'title';      // title | lobby | playing
+let net = {
+  ws: null,
+  connected: false,
+  seat: -1,
+  room: null,
+  name: '',
+  peerName: '',
+  rooms: [],
+  error: ''
+};
+net.name = (function(){ try { return localStorage.getItem('wyw_name') || ''; } catch(e){ return ''; } })();
 let broadcasts = [];          // 右上角军情播报
 let intelTimer = 0;           // 局势检查间隔
 let lastIntel = '';           // 上一次播报的类型
 let lastIntelAt = -99;        // 上一次播报的时间
 const TITLE = { name: '魏彦吾模拟器' };
-const GAME_VERSION = 'v2.9';
+const GAME_VERSION = 'v4.0';
 const FLAG_SPAWN_TIME = 15;   // 旗帜每 15 秒产一个单位
 const CAPTURE_SPEED = 30;     // 每秒占领进度
 const FLAG_COUNT = 10;        // 旗帜数量
@@ -1921,10 +1932,15 @@ function buildTerrainCache(){
   const tc = cv.getContext('2d');
 
   const realCtx = ctx;
-  ctx = tc;
-  drawGrid();
-  drawWalls();
-  ctx = realCtx;
+  try {
+    ctx = tc;
+    drawGrid();
+    drawWalls();
+  } catch (err) {
+    console.error('地形缓存构建失败', err);
+  } finally {
+    ctx = realCtx;   // 无论如何都要切回来
+  }
 
   terrainCache = cv;
 }
@@ -2124,12 +2140,11 @@ function drawUnit(u){
   if (u.isTower){
     if (u.isBaseTower){
       if (IMG.base && IMG.base.complete && IMG.base.naturalWidth){
-        // 白底图用 multiply 去底；车头跟着移动方向转
+        // 透明底 PNG，直接画，车头跟着移动方向转
         ctx.save();
         ctx.translate(u.x, u.y);
         ctx.rotate(u.facing + Math.PI / 2);
-        ctx.globalCompositeOperation = 'multiply';
-        ctx.drawImage(IMG.base, 0, 0, 1400, 1400, -66, -66, 132, 132);
+        ctx.drawImage(IMG.base, -66, -66, 132, 132);
         ctx.restore();
       } else {
         ctx.fillStyle = '#161d28';
@@ -2498,22 +2513,28 @@ function titleLayout(){
   const compact = H < 560;
   const px = W * 0.60;
   const pw = compact ? W * 0.38 : W * 0.34;
-  const py = compact ? H * 0.05 : H * 0.07;
-  const ph = compact ? H * 0.40 : H * 0.54;
-  const gap1 = compact ? 20 : 36;
-  const gap2 = compact ? 40 : 64;
+  const py = compact ? H * 0.03 : H * 0.07;
+  const ph = compact ? H * 0.52 : H * 0.54;
+  const gap1 = compact ? 18 : 36;
+  const gap2 = compact ? 38 : 64;
   return { lx: W * 0.28, px, pw, py, ph, nameY: py + ph + gap1, sliderY: py + ph + gap2 };
 }
 
 function startBtnRect(){
   const L = titleLayout();
   const compact = H < 560;
-  return {
-    x: L.lx - (compact ? 100 : 130),
-    y: compact ? H * 0.77 : H * 0.70,
-    w: compact ? 200 : 260,
-    h: compact ? 46 : 58
-  };
+  const w = compact ? 140 : 180;
+  const h = compact ? 46 : 58;
+  const gap = compact ? 12 : 18;
+  const total = w * 2 + gap;
+  return { x: L.lx - total / 2, y: compact ? H * 0.77 : H * 0.70, w, h };
+}
+
+function coopBtnRect(){
+  const r = startBtnRect();
+  const compact = H < 560;
+  const gap = compact ? 12 : 18;
+  return { x: r.x + r.w + gap, y: r.y, w: r.w, h: r.h };
 }
 
 function startGame(){
@@ -2575,20 +2596,29 @@ function drawTitle(){
   ctx.font = (compact ? 9 : 11) + 'px ui-monospace, Consolas, monospace';
   ctx.fillText('LUNG MEN GUARD BUREAU  //  DEFENSE COMMAND', L.lx, compact ? H * 0.675 : H * 0.62);
 
-  // 开始按钮
-  const r = startBtnRect();
-  const hover = mouseX >= r.x && mouseX <= r.x + r.w && mouseY >= r.y && mouseY <= r.y + r.h;
-  ctx.beginPath();
-  ctx.roundRect(r.x, r.y, r.w, r.h, 6);
-  ctx.fillStyle = hover ? 'rgba(42,88,130,.95)' : 'rgba(22,40,60,.9)';
-  ctx.fill();
-  ctx.strokeStyle = hover ? 'rgba(150,220,255,.95)' : 'rgba(110,180,230,.6)';
-  ctx.lineWidth = 1.5;
-  ctx.stroke();
+  // 两个按钮：单机 / 联机
+  const r1 = startBtnRect();
+  const r2 = coopBtnRect();
+  const btns = [
+    { r: r1, label: '开始指挥' },
+    { r: r2, label: '协同指挥' }
+  ];
+  for (const b of btns){
+    const rr = b.r;
+    const hv = mouseX >= rr.x && mouseX <= rr.x + rr.w && mouseY >= rr.y && mouseY <= rr.y + rr.h;
+    ctx.beginPath();
+    ctx.roundRect(rr.x, rr.y, rr.w, rr.h, 6);
+    ctx.fillStyle = hv ? 'rgba(42,88,130,.95)' : 'rgba(22,40,60,.9)';
+    ctx.fill();
+    ctx.strokeStyle = hv ? 'rgba(150,220,255,.95)' : 'rgba(110,180,230,.6)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
 
-  ctx.fillStyle = hover ? '#ffffff' : '#cfe9ff';
-  ctx.font = 'bold ' + (compact ? 18 : 21) + 'px system-ui, "Microsoft YaHei", sans-serif';
-  ctx.fillText('开始指挥', L.lx, r.y + (compact ? 30 : 37));
+    ctx.fillStyle = hv ? '#ffffff' : '#cfe9ff';
+    ctx.font = 'bold ' + (compact ? 16 : 19) + 'px system-ui, "Microsoft YaHei", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(b.label, rr.x + rr.w / 2, rr.y + (compact ? 30 : 37));
+  }
 
   // ---------- 右边：难度立绘 ----------
   const even = difficulty - (difficulty % 2);
@@ -2654,7 +2684,8 @@ function drawTitle(){
   // 这一档随机到的升级
   const gap = 4;
   const bw = (L.pw - gap * (UPGRADE_KEYS.length - 1)) / UPGRADE_KEYS.length;
-  const by = trackY + 22;
+  // 手机上让这排框和左边「开始指挥」按钮平齐
+  const by = compact ? Math.round(H * 0.77) : trackY + 22;
   for (let i = 0; i < UPGRADE_KEYS.length; i++){
     const k = UPGRADE_KEYS[i];
     const bx = L.px + i * (bw + gap);
@@ -2733,17 +2764,20 @@ function draw(){
   }
 
   if (gameState === 'title'){ drawTitle(); return; }
+  if (gameState === 'lobby'){ drawLobby(); return; }
 
   ctx.fillStyle = '#0d1117';
   ctx.fillRect(0, 0, W, H);
 
   // 地形：预渲染好的整张世界图，一次贴上来
-  if (!terrainCache) buildTerrainCache();
+  if (!terrainCache && IMG.ground && IMG.ground.complete && IMG.ground.naturalWidth){
+    buildTerrainCache();
+  }
 
   ctx.save();
   ctx.scale(camZoom, camZoom);
   ctx.translate(-camX, -camY);
-  ctx.drawImage(terrainCache, 0, 0);
+  if (terrainCache) ctx.drawImage(terrainCache, 0, 0);
   drawBases();
   drawFlags();
   ctx.restore();
@@ -2769,7 +2803,12 @@ function draw(){
 // 结算画面：难度、敌方初始升级、画像、战损、时长、夺点
 function backBtnRect(){
   const compact = H < 560;
-  if (compact) return { x: W / 2 - 100, y: H - 46, w: 200, h: 38 };
+  if (compact){
+    // 三栏布局：按钮放中间那栏、标题下面
+    const rs = 0.6;
+    const bw = 170 * rs, bh = 38 * rs;
+    return { x: W / 2 - bw / 2, y: H * 0.60, w: bw, h: bh };
+  }
   return { x: W / 2 - 120, y: H - 108, w: 240, h: 50 };
 }
 
@@ -2792,29 +2831,52 @@ function drawResult(){
   const VW = W / rs, VH = H / rs;
 
   const win = winner === PLAYER;
-  const cx = VW / 2;
+
+  // 小屏三栏：立绘 | 标题+按钮 | 数据
+  let cxCol, ix, iy, iw, ih, lx, lw, ry;
+  if (compact){
+    const pad = VW * 0.02;
+    const gap = VW * 0.015;
+    const total = VW - pad * 2 - gap * 2;
+    const colA = total * 0.27;   // 立绘
+    const colB = total * 0.28;   // 中间
+    const colC = total * 0.45;   // 详情（放宽）
+    iw = colA * 0.94;
+    ih = iw * 0.91;              // 比原来矮 30%
+    ix = pad + (colA - iw) / 2;
+    iy = VH * 0.14;
+    cxCol = pad + colA + gap + colB / 2;
+    lx = pad + colA + gap + colB + gap;
+    lw = colC;
+    ry = VH * 0.12;
+  } else {
+    cxCol = VW / 2;
+    iw = Math.min(VW * 0.20, 220);
+    ih = iw * 1.25;
+    ix = cxCol - iw - 40;
+    iy = VH * 0.30;
+    lx = cxCol + 40;
+    lw = Math.min(VW * 0.42, 460);
+    ry = VH * 0.30;
+  }
 
   ctx.textAlign = 'center';
   ctx.textBaseline = 'alphabetic';
 
-  ctx.font = 'bold 52px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.font = 'bold ' + (compact ? 40 : 52) + 'px system-ui, "Microsoft YaHei", sans-serif';
   ctx.fillStyle = win ? '#7dffb8' : '#ff5b5b';
   ctx.shadowColor = win ? 'rgba(125,255,184,.5)' : 'rgba(255,91,91,.5)';
   ctx.shadowBlur = 24;
-  ctx.fillText(win ? '胜利' : '失败', cx, VH * 0.16);
+  ctx.fillText(win ? '胜利' : '失败', cxCol, compact ? VH * 0.34 : VH * 0.16);
   ctx.shadowBlur = 0;
 
-  ctx.font = '15px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.font = (compact ? 12 : 15) + 'px system-ui, "Microsoft YaHei", sans-serif';
   ctx.fillStyle = 'rgba(255,255,255,.62)';
-  ctx.fillText(win ? '切尔诺伯格移动城市已摧毁' : '龙门移动城市已摧毁', cx, VH * 0.21);
+  ctx.fillText(win ? '切尔诺伯格移动城市已摧毁' : '龙门移动城市已摧毁', cxCol, compact ? VH * 0.40 : VH * 0.21);
 
   // 立绘
   const even = difficulty - (difficulty % 2);
   const img = DIFF_IMGS[even];
-  const iw = Math.min(VW * 0.20, 220);
-  const ih = iw * 1.25;
-  const ix = cx - iw - 40;
-  const iy = VH * 0.30;
 
   ctx.save();
   ctx.beginPath();
@@ -2860,10 +2922,7 @@ function drawResult(){
     ['夺点次数', '我方 ' + stats.pCap + ' / 敌方 ' + stats.eCap]
   ];
 
-  const lx = cx + 40;
-  const lw = Math.min(VW * 0.42, 460);
-  const rowH = 34;
-  const ry = VH * 0.30;
+  const rowH = compact ? 24 : 34;
 
   ctx.textAlign = 'left';
   for (let i = 0; i < rows.length; i++){
@@ -2961,6 +3020,219 @@ function drawResult(){
   ctx.restore();
 }
 
+// ---------------- 联机大厅 ----------------
+function lobbyNameRect(){
+  const compact = H < 560;
+  return { x: W * 0.05, y: H * (compact ? 0.28 : 0.30), w: Math.min(W * 0.30, 300), h: compact ? 38 : 44 };
+}
+
+function lobbyBackRect(){
+  return { x: 16, y: H - (H < 560 ? 46 : 60), w: 110, h: 38 };
+}
+
+function lobbySlotRects(){
+  // 房间格子：一行一个房间，两个座位；没房间时给个空房让人点进去开
+  const compact = H < 560;
+  const x0 = W * 0.46;
+  const w = W * 0.48;
+  const slotW = (w - 10) / 2;
+  const rowH = compact ? 52 : 64;
+  const y0 = H * (compact ? 0.24 : 0.26);
+  const list = net.rooms.length ? net.rooms : [{ id: '', seats: [null, null], isNew: true }];
+  const out = [];
+  for (let i = 0; i < list.length && i < 4; i++){
+    const y = y0 + i * (rowH + 10);
+    out.push({
+      room: list[i],
+      a: { x: x0, y, w: slotW, h: rowH },
+      b: { x: x0 + slotW + 10, y, w: slotW, h: rowH }
+    });
+  }
+  return out;
+}
+
+function drawLobby(){
+  const compact = H < 560;
+
+  // 背景
+  ctx.fillStyle = '#05090f';
+  ctx.fillRect(0, 0, W, H);
+  ctx.strokeStyle = 'rgba(80,140,200,.04)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = 0; x < W; x += 56){ ctx.moveTo(x, 0); ctx.lineTo(x, H); }
+  for (let y = 0; y < H; y += 56){ ctx.moveTo(0, y); ctx.lineTo(W, y); }
+  ctx.stroke();
+
+  // 标题
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'alphabetic';
+  ctx.shadowColor = 'rgba(120,200,255,.45)';
+  ctx.shadowBlur = 18;
+  ctx.fillStyle = '#eaf4ff';
+  ctx.font = 'bold ' + (compact ? 24 : 34) + 'px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillText('等等我有个朋友', W / 2, H * (compact ? 0.16 : 0.15));
+  ctx.shadowBlur = 0;
+
+  // ---- 左：呼号 ----
+  const nr = lobbyNameRect();
+  ctx.textAlign = 'left';
+  ctx.fillStyle = 'rgba(150,200,240,.8)';
+  ctx.font = (compact ? 12 : 14) + 'px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillText('你的呼号', nr.x, nr.y - 8);
+
+  ctx.fillStyle = 'rgba(10,20,32,.85)';
+  ctx.beginPath();
+  ctx.roundRect(nr.x, nr.y, nr.w, nr.h, 5);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(120,180,230,.4)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  ctx.fillStyle = '#dcefff';
+  ctx.font = (compact ? 15 : 18) + 'px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillText(net.name || '（点这里输入）', nr.x + 12, nr.y + nr.h / 2 + 6);
+
+  // ---- 左下：说明 ----
+  const tips = [
+    '· 两台设备连同一个 WiFi',
+    '· 一台电脑双击「启动联机」',
+    '· 打开控制台里的局域网地址',
+    '· 两边都点空位入座',
+    '· 两个座位坐满自动开打'
+  ];
+  ctx.fillStyle = 'rgba(140,180,220,.55)';
+  ctx.font = (compact ? 11 : 13) + 'px system-ui, "Microsoft YaHei", sans-serif';
+  const ty0 = H * (compact ? 0.52 : 0.55);
+  tips.forEach((t, i) => ctx.fillText(t, nr.x, ty0 + i * (compact ? 18 : 22)));
+
+  // ---- 右：房间列表 ----
+  const slots = lobbySlotRects();
+  if (!slots.length){
+    ctx.textAlign = 'left';
+    ctx.fillStyle = 'rgba(140,180,220,.5)';
+    ctx.font = (compact ? 12 : 14) + 'px system-ui, "Microsoft YaHei", sans-serif';
+    ctx.fillText(net.connected ? '还没有房间，点下面创建一个' : '正在连接服务器…', W * 0.46, H * 0.42);
+  }
+
+  for (const s of slots){
+    const room = s.room;
+    [['A', s.a, 0], ['B', s.b, 1]].forEach(([tag, rect, seat]) => {
+      const taken = room.seats[seat];
+      const hv = mouseX >= rect.x && mouseX <= rect.x + rect.w && mouseY >= rect.y && mouseY <= rect.y + rect.h;
+      ctx.beginPath();
+      ctx.roundRect(rect.x, rect.y, rect.w, rect.h, 6);
+      ctx.fillStyle = taken ? 'rgba(30,60,48,.9)' : (hv ? 'rgba(42,88,130,.9)' : 'rgba(14,24,36,.85)');
+      ctx.fill();
+      ctx.strokeStyle = taken ? 'rgba(125,255,184,.5)' : (hv ? 'rgba(150,220,255,.9)' : 'rgba(110,150,190,.3)');
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+
+      ctx.textAlign = 'center';
+      ctx.fillStyle = taken ? '#8dffc0' : 'rgba(150,190,230,.55)';
+      ctx.font = (compact ? 13 : 15) + 'px system-ui, "Microsoft YaHei", sans-serif';
+      ctx.fillText(taken || '空位', rect.x + rect.w / 2, rect.y + rect.h / 2 + 5);
+
+      if (taken){
+        ctx.font = (compact ? 9 : 10) + 'px ui-monospace, Consolas, monospace';
+        ctx.fillStyle = 'rgba(120,255,184,.55)';
+        ctx.fillText(room.id, rect.x + rect.w / 2, rect.y + (compact ? 12 : 14));
+      }
+    });
+
+    // 房间号
+    ctx.textAlign = 'right';
+    ctx.font = (compact ? 11 : 12) + 'px ui-monospace, Consolas, monospace';
+    ctx.fillStyle = 'rgba(120,255,184,.7)';
+    ctx.fillText('房间 ' + room.id, s.b.x + s.b.w, s.b.y - 6);
+  }
+
+  // ---- 返回 ----
+  const br = lobbyBackRect();
+  const bhv = mouseX >= br.x && mouseX <= br.x + br.w && mouseY >= br.y && mouseY <= br.y + br.h;
+  ctx.beginPath();
+  ctx.roundRect(br.x, br.y, br.w, br.h, 5);
+  ctx.fillStyle = bhv ? 'rgba(42,88,130,.9)' : 'rgba(18,28,40,.85)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(110,160,210,.4)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#cfe9ff';
+  ctx.font = (compact ? 13 : 15) + 'px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillText('返回', br.x + br.w / 2, br.y + br.h / 2 + 5);
+
+  // 房间码提示（联机时）
+  if (net.room){
+    ctx.textAlign = 'right';
+    ctx.fillStyle = 'rgba(125,255,184,.8)';
+    ctx.font = (compact ? 12 : 14) + 'px system-ui, "Microsoft YaHei", sans-serif';
+    ctx.fillText('房间 ' + net.room + (net.peerName ? '  ·  对手：' + net.peerName : '  ·  等待另一位…'), W - 16, H - 16);
+  }
+
+  if (net.error){
+    ctx.textAlign = 'left';
+    ctx.fillStyle = 'rgba(255,120,120,.8)';
+    ctx.font = (compact ? 11 : 13) + 'px system-ui, "Microsoft YaHei", sans-serif';
+    ctx.fillText(net.error, nr.x, H - 30);
+  }
+}
+
+// ---------------- 网络 ----------------
+function netConnect(){
+  if (net.ws) return;
+  if (location.protocol === 'file:'){
+    net.error = '要用 http 地址打开才能联机（双击「启动联机.bat」）';
+    return;
+  }
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  let ws;
+  try {
+    ws = new WebSocket(proto + '://' + location.host + '/');
+  } catch (e){
+    net.error = '连接失败：' + e.message;
+    return;
+  }
+  net.ws = ws;
+  ws.onopen = () => {
+    net.connected = true;
+    net.error = '';
+    ws.send(JSON.stringify({ t: 'hello', name: net.name || '无名' }));
+  };
+  ws.onclose = () => {
+    net.connected = false;
+    net.ws = null;
+    net.error = '和服务器断开了';
+  };
+  ws.onerror = () => { net.error = '连不上服务器'; };
+  ws.onmessage = (ev) => {
+    let m;
+    try { m = JSON.parse(ev.data); } catch (e){ return; }
+    if (m.t === 'rooms') net.rooms = m.rooms || [];
+    else if (m.t === 'seat'){ net.seat = m.seat; net.room = m.room; }
+    else if (m.t === 'peerSat'){ /* 对方入座 */ }
+    else if (m.t === 'peerLeft'){ net.peerName = ''; }
+    else if (m.t === 'peerSat'){ net.peerName = m.name || ''; }
+    else if (m.t === 'start'){ net.seat = m.seat; net.peerName = (m.names && m.names[1 - m.seat]) || ''; net.started = true; }
+  };
+}
+
+function enterLobby(){
+  gameState = 'lobby';
+  netConnect();
+}
+
+function backToTitle(){
+  if (net.ws){ try { net.ws.close(); } catch (e){} }
+  net.ws = null;
+  net.connected = false;
+  net.seat = -1;
+  net.room = null;
+  net.rooms = [];
+  net.error = '';
+  gameState = 'title';
+}
+
 // ---------------- 输入 ----------------
 function screenPos(e){
   // canvas 是 fixed inset:0 铺满窗口，clientX/Y 就是画布坐标
@@ -3026,12 +3298,55 @@ function tp(t){
   return { x: t.clientX, y: t.clientY };
 }
 
+function lobbyTap(sp){
+  // 返回
+  const br = lobbyBackRect();
+  if (sp.x >= br.x && sp.x <= br.x + br.w && sp.y >= br.y && sp.y <= br.y + br.h){
+    backToTitle();
+    return;
+  }
+  // 呼号输入
+  const nr = lobbyNameRect();
+  if (sp.x >= nr.x && sp.x <= nr.x + nr.w && sp.y >= nr.y && sp.y <= nr.y + nr.h){
+    lobbyFocus = true;
+    return;
+  }
+  lobbyFocus = false;
+
+  // 座位
+  for (const s of lobbySlotRects()){
+    for (const [rect, seat] of [[s.a, 0], [s.b, 1]]){
+      if (sp.x >= rect.x && sp.x <= rect.x + rect.w && sp.y >= rect.y && sp.y <= rect.y + rect.h){
+        const taken = s.room.seats[seat];
+        if (taken) return;
+        if (!net.ws){ net.error = '还没连上服务器'; return; }
+        // 空房：现生成一个 4 位房号
+        const roomId = s.room.id || Math.random().toString(36).slice(2, 6).toUpperCase();
+        net.ws.send(JSON.stringify({ t: 'sit', room: roomId, seat }));
+        net.room = roomId;
+        net.seat = seat;
+        return;
+      }
+    }
+  }
+}
+
+let lobbyFocus = false;
+
 function touchTap(sp){
+  // 联机大厅
+  if (gameState === 'lobby'){ lobbyTap(sp); return; }
+
   // 标题页：开始 / 难度条
   if (gameState === 'title'){
     const b = startBtnRect();
     if (sp.x >= b.x && sp.x <= b.x + b.w && sp.y >= b.y && sp.y <= b.y + b.h){
       startGame();
+      return;
+    }
+    const cb = coopBtnRect();
+    if (sp.x >= cb.x && sp.x <= cb.x + cb.w && sp.y >= cb.y && sp.y <= cb.y + cb.h){
+      enterLobby();
       return;
     }
     const sl = sliderRect();
@@ -3270,6 +3585,11 @@ cvs.addEventListener('mousedown', e => {
       startGame();
       return;
     }
+    const cb = coopBtnRect();
+    if (sp.x >= cb.x && sp.x <= cb.x + cb.w && sp.y >= cb.y && sp.y <= cb.y + cb.h){
+      enterLobby();
+      return;
+    }
     const sl = sliderRect();
     if (sp.y >= sl.y - 16 && sp.y <= sl.y + 16 && sp.x >= sl.x - 12 && sp.x <= sl.x + sl.w + 12){
       diffDragging = true;
@@ -3389,6 +3709,25 @@ window.addEventListener('mouseup', e => {
 });
 
 window.addEventListener('keydown', e => {
+  // 联机大厅：呼号输入
+  if (gameState === 'lobby'){
+    if (e.key === 'Escape'){ lobbyFocus = false; return; }
+    if (!lobbyFocus) return;
+    if (e.key === 'Backspace'){
+      net.name = net.name.slice(0, -1);
+      try { localStorage.setItem('wyw_name', net.name); } catch (err){}
+      e.preventDefault();
+    } else if (e.key === 'Enter'){
+      lobbyFocus = false;
+      if (net.ws) net.ws.send(JSON.stringify({ t: 'hello', name: net.name || '无名' }));
+    } else if (e.key.length === 1 && net.name.length < 12){
+      net.name += e.key;
+      try { localStorage.setItem('wyw_name', net.name); } catch (err){}
+      e.preventDefault();
+    }
+    return;
+  }
+
   const k = e.key.toLowerCase();
   if (k === 'a'){
     attackPending = true;
@@ -3462,6 +3801,13 @@ function loop(now){
 }
 diffRoll = rollDifficulty(difficulty);
 requestAnimationFrame(loop);
+
+// 调试入口：#lobby 直接进联机大厅
+if (location.hash === '#lobby'){
+  gameState = 'lobby';
+  if (!net.name) net.name = '龙门-01';
+  try { netConnect(); } catch (e) { console.error(e); }
+}
 
 // PWA：装了就能加到主屏幕、断网也能玩
 if ('serviceWorker' in navigator){

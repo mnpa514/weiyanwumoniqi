@@ -1,4 +1,4 @@
-const CACHE = 'weiyanwu-v2.9';
+const CACHE = 'weiyanwu-v3.8';
 const FILES = [
   './',
   './index.html',
@@ -9,7 +9,6 @@ const FILES = [
   './assets/ground.png',
   './assets/flag.png',
   './assets/logo.png',
-  './assets/tower.png',
   './assets/tower_turret.png',
   './assets/soldier_player.png',
   './assets/soldier_enemy.png',
@@ -46,7 +45,7 @@ self.addEventListener('fetch', (e) => {
 
   const url = new URL(e.request.url);
 
-  // 页面本身走网络优先：这样你一上传新版，刷新就能拿到
+  // 页面走网络优先：上传新版后刷新就能拿到
   const isPage = e.request.mode === 'navigate' ||
                  url.pathname.endsWith('/') ||
                  url.pathname.endsWith('index.html');
@@ -62,7 +61,7 @@ self.addEventListener('fetch', (e) => {
     return;
   }
 
-  // 图片等其他资源：缓存优先（断网也能用）
+  // 图片等资源：缓存优先（断网也能用）
   e.respondWith(
     caches.match(e.request).then((hit) => {
       if (hit) return hit;
