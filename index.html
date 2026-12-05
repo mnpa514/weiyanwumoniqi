@@ -185,7 +185,9 @@ let booted = false;
 
 function resize(){
   const oldW = W, oldH = H;
-  const dpr = window.devicePixelRatio || 1;
+  // 像素比封顶：平板 dpr 到 3 时 canvas 面积翻几倍，直接卡
+  const rawDpr = window.devicePixelRatio || 1;
+  const dpr = Math.min(rawDpr, 2);
   W = window.innerWidth;
   H = window.innerHeight;
   cvs.width = Math.round(W * dpr);
@@ -3090,7 +3092,8 @@ cvs.addEventListener('touchmove', e => {
     return;
   }
 
-  if (tMode !== 'tap' || e.touches.length !== 1 || !tStartSP) return;
+  if (tMode !== 'tap' && tMode !== 'drag') return;
+  if (e.touches.length !== 1 || !tStartSP) return;
   const sp = tp(e.touches[0]);
   const dx = sp.x - tStartSP.x, dy = sp.y - tStartSP.y;
   if (Math.hypot(dx, dy) > 12){
@@ -3105,9 +3108,16 @@ cvs.addEventListener('touchmove', e => {
 cvs.addEventListener('touchend', e => {
   e.preventDefault();
 
-  if (tMode === 'pan'){
+  if (tMode === 'pan'){ 
     if (e.touches.length === 0){ tMode = null; tPanLast = null; }
     return;
+  }
+
+  // 抬手时把最后位置补上，否则框选只到倒数第二帧
+  if (e.changedTouches && e.changedTouches.length){
+    const sp = tp(e.changedTouches[0]);
+    if (drag){ drag.x1 = sp.x + camX; drag.y1 = sp.y + camY; }
+    if (tMode === 'tap') tStartSP = tStartSP || sp;
   }
 
   // 标题页的难度条：按住拖动
