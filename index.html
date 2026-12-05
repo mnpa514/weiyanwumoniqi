@@ -38,7 +38,7 @@ function loadImg(key, src){
 loadImg('soldierP', 'assets/soldier_player.png');
 loadImg('soldierE', 'assets/soldier_enemy.png');
 loadImg('turret', 'assets/tower_turret.png');
-loadImg('base', 'assets/base_city.png');
+loadImg('base', 'assets/base_city.png?v=4');
 loadImg('flag', 'assets/flag.png');
 loadImg('ground', 'assets/ground.png');
 loadImg('logo', 'assets/logo.png');
@@ -247,7 +247,7 @@ let intelTimer = 0;           // 局势检查间隔
 let lastIntel = '';           // 上一次播报的类型
 let lastIntelAt = -99;        // 上一次播报的时间
 const TITLE = { name: '魏彦吾模拟器' };
-const GAME_VERSION = 'v4.0';
+const GAME_VERSION = 'v4.1';
 const FLAG_SPAWN_TIME = 15;   // 旗帜每 15 秒产一个单位
 const CAPTURE_SPEED = 30;     // 每秒占领进度
 const FLAG_COUNT = 10;        // 旗帜数量
@@ -3095,6 +3095,7 @@ function drawLobby(){
 
   // ---- 左下：说明 ----
   const tips = [
+    '【联机功能还没做完，这一版只能测房间】',
     '· 两台设备连同一个 WiFi',
     '· 一台电脑双击「启动联机」',
     '· 打开控制台里的局域网地址',
@@ -3577,6 +3578,12 @@ cvs.addEventListener('contextmenu', e => e.preventDefault());
 cvs.addEventListener('mousedown', e => {
   const sp = screenPos(e);
   mouse = sp;
+
+  // 联机大厅
+  if (gameState === 'lobby'){
+    lobbyTap(sp);
+    return;
+  }
 
   // 标题页：开始按钮 / 难度滑块
   if (gameState === 'title'){
