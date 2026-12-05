@@ -254,7 +254,7 @@ let intelTimer = 0;           // 局势检查间隔
 let lastIntel = '';           // 上一次播报的类型
 let lastIntelAt = -99;        // 上一次播报的时间
 const TITLE = { name: '魏彦吾模拟器' };
-const GAME_VERSION = 'v5.0';
+const GAME_VERSION = 'v5.2';
 const FLAG_SPAWN_TIME = 15;   // 旗帜每 15 秒产一个单位
 const CAPTURE_SPEED = 30;     // 每秒占领进度
 const FLAG_COUNT = 10;        // 旗帜数量
@@ -2772,7 +2772,7 @@ function draw(){
   }
 
   if (gameState === 'title'){ drawTitle(); return; }
-  if (gameState === 'lobby'){ drawLobby(); return; }
+  if (gameState === 'lobby'){ drawLobby(); layoutInputs(); return; }
 
   ctx.fillStyle = '#0d1117';
   ctx.fillRect(0, 0, W, H);
@@ -3080,6 +3080,11 @@ function drawLobby(){
   ctx.fillText('等等我有个朋友', W / 2, H * (compact ? 0.14 : 0.14));
   ctx.shadowBlur = 0;
 
+  // 开发中警告
+  ctx.fillStyle = 'rgba(255,145,110,.95)';
+  ctx.font = 'bold ' + (compact ? 12 : 15) + 'px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillText('⚠ 联机还没做完，现在只能测连接，还打不了对局', W / 2, H * (compact ? 0.20 : 0.19));
+
   // ---- 呼号 ----
   const nr = lobbyNameRect();
   ctx.textAlign = 'left';
@@ -3209,6 +3214,75 @@ function lobbyTap(sp){
   }
 }
 
+// ---------------- 原生输入框（手机上才弹得出键盘） ----------------
+let nameInputEl = null;
+let targetInputEl = null;
+
+function makeInput(placeholder, maxLen){
+  const el = document.createElement('input');
+  el.type = 'text';
+  el.maxLength = maxLen;
+  el.placeholder = placeholder;
+  el.autocomplete = 'off';
+  el.autocapitalize = 'off';
+  el.spellcheck = false;
+  el.style.position = 'fixed';
+  el.style.boxSizing = 'border-box';
+  el.style.background = 'transparent';
+  el.style.border = 'none';
+  el.style.outline = 'none';
+  el.style.padding = '0 12px';
+  el.style.color = '#dcefff';
+  el.style.fontFamily = 'system-ui, "Microsoft YaHei", sans-serif';
+  el.style.zIndex = '20';
+  el.style.display = 'none';
+  document.body.appendChild(el);
+  return el;
+}
+
+function layoutInputs(){
+  const compact = H < 560;
+  if (!nameInputEl){
+    nameInputEl = makeInput('你的呼号', 12);
+    targetInputEl = makeInput('wywxxxx', 12);
+    targetInputEl.style.fontFamily = 'ui-monospace, Consolas, monospace';
+    nameInputEl.addEventListener('input', () => {
+      net.name = nameInputEl.value;
+      try { localStorage.setItem('wyw_name', net.name); } catch (e){}
+    });
+    targetInputEl.addEventListener('input', () => {
+      net.target = targetInputEl.value.trim().toLowerCase();
+    });
+    targetInputEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter'){ e.preventDefault(); targetInputEl.blur(); netJoin(net.target); }
+    });
+  }
+
+  const show = (gameState === 'lobby');
+  nameInputEl.style.display = show ? 'block' : 'none';
+  targetInputEl.style.display = show ? 'block' : 'none';
+  if (!show) return;
+
+  const nr = lobbyNameRect();
+  const tr = lobbyTargetRect();
+  const fs = compact ? 14 : 17;
+
+  nameInputEl.style.left = nr.x + 'px';
+  nameInputEl.style.top = nr.y + 'px';
+  nameInputEl.style.width = nr.w + 'px';
+  nameInputEl.style.height = nr.h + 'px';
+  nameInputEl.style.fontSize = fs + 'px';
+
+  targetInputEl.style.left = tr.x + 'px';
+  targetInputEl.style.top = tr.y + 'px';
+  targetInputEl.style.width = tr.w + 'px';
+  targetInputEl.style.height = tr.h + 'px';
+  targetInputEl.style.fontSize = fs + 'px';
+
+  if (nameInputEl.value !== net.name) nameInputEl.value = net.name;
+  if (targetInputEl.value !== net.target) targetInputEl.value = net.target;
+}
+
 function enterLobby(){
   lockLandscape();
   gameState = 'lobby';
@@ -3321,23 +3395,6 @@ function lockLandscape(){
       screen.orientation.lock('landscape').catch(() => {});
     }
   } catch (e) {}
-}
-
-function enterLobby(){
-  lockLandscape();
-  gameState = 'lobby';
-  netConnect();
-}
-
-function backToTitle(){
-  if (net.ws){ try { net.ws.close(); } catch (e){} }
-  net.ws = null;
-  net.connected = false;
-  net.seat = -1;
-  net.room = null;
-  net.rooms = [];
-  net.error = '';
-  gameState = 'title';
 }
 
 // ---------------- 输入 ----------------
