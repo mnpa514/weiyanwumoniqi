@@ -1,4 +1,4 @@
-const CACHE = 'weiyanwu-v1.2';
+const CACHE = 'weiyanwu-v1.4';
 const FILES = [
   './',
   './index.html',
@@ -43,6 +43,26 @@ self.addEventListener('activate', (e) => {
 
 self.addEventListener('fetch', (e) => {
   if (e.request.method !== 'GET') return;
+
+  const url = new URL(e.request.url);
+
+  // 页面本身走网络优先：这样你一上传新版，刷新就能拿到
+  const isPage = e.request.mode === 'navigate' ||
+                 url.pathname.endsWith('/') ||
+                 url.pathname.endsWith('index.html');
+
+  if (isPage){
+    e.respondWith(
+      fetch(e.request).then((res) => {
+        const copy = res.clone();
+        caches.open(CACHE).then((c) => c.put(e.request, copy)).catch(() => {});
+        return res;
+      }).catch(() => caches.match(e.request).then((hit) => hit || caches.match('./index.html')))
+    );
+    return;
+  }
+
+  // 图片等其他资源：缓存优先（断网也能用）
   e.respondWith(
     caches.match(e.request).then((hit) => {
       if (hit) return hit;
@@ -50,7 +70,7 @@ self.addEventListener('fetch', (e) => {
         const copy = res.clone();
         caches.open(CACHE).then((c) => c.put(e.request, copy)).catch(() => {});
         return res;
-      }).catch(() => caches.match('./index.html'));
+      });
     })
   );
 });

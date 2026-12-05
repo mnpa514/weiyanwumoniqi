@@ -184,13 +184,17 @@ function sfxClick(){
   tone(1200, 0.03, 'square', 0.03);
 }
 let W = 0, H = 0;
+let DPR = 1;
+const FOG_SCALE = 0.6;
 let booted = false;
 
 function resize(){
   const oldW = W, oldH = H;
-  // 像素比封顶：平板 dpr 到 3 时 canvas 面积翻几倍，直接卡
+  // 像素比封顶：触屏设备更低，不然 canvas 面积翻几倍直接卡
   const rawDpr = window.devicePixelRatio || 1;
-  const dpr = Math.min(rawDpr, 2);
+  const touchDevice = ('ontouchstart' in window) || navigator.maxTouchPoints > 0;
+  const dpr = Math.min(rawDpr, touchDevice ? 1.5 : 2);
+  DPR = dpr;
   W = window.innerWidth;
   H = window.innerHeight;
   cvs.width = Math.round(W * dpr);
@@ -198,9 +202,10 @@ function resize(){
   cvs.style.width = W + 'px';
   cvs.style.height = H + 'px';
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  fogCvs.width = cvs.width;
-  fogCvs.height = cvs.height;
-  fogCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  // 迷雾是模糊的，降分辨率渲染，省一大截
+  fogCvs.width = Math.max(1, Math.round(cvs.width * FOG_SCALE));
+  fogCvs.height = Math.max(1, Math.round(cvs.height * FOG_SCALE));
+  fogCtx.setTransform(dpr * FOG_SCALE, 0, 0, dpr * FOG_SCALE, 0, 0);
 
   if (!booted){
     if (W >= 200 && H >= 200){
@@ -229,7 +234,7 @@ let intelTimer = 0;           // 局势检查间隔
 let lastIntel = '';           // 上一次播报的类型
 let lastIntelAt = -99;        // 上一次播报的时间
 const TITLE = { name: '魏彦吾模拟器' };
-const GAME_VERSION = 'v1.3';
+const GAME_VERSION = 'v1.4';
 const FLAG_SPAWN_TIME = 15;   // 旗帜每 15 秒产一个单位
 const CAPTURE_SPEED = 30;     // 每秒占领进度
 const FLAG_COUNT = 10;        // 旗帜数量
@@ -2237,9 +2242,11 @@ function drawDrag(){
 }
 
 function mmRect(){
-  const w = 200;
+  const compact = H < 560;
+  const w = compact ? 118 : 200;
   const h = w * WORLD_H / WORLD_W;
-  return { x: W - w - 16, y: H - h - 16, w, h };
+  const pad = compact ? 8 : 16;
+  return { x: W - w - pad, y: H - h - pad, w, h };
 }
 
 function drawMinimap(){
@@ -2326,11 +2333,18 @@ function drawHUD(){
   ctx.fillText('敌方旗 ' + theirs, W / 2 + 90, 28);
 
   ctx.textAlign = 'left';
-  ctx.fillStyle = 'rgba(255,255,255,.55)';
-  ctx.font = '13px system-ui, "Microsoft YaHei", sans-serif';
-  ctx.fillText('左键拖框选  ·  空格全选  ·  右键移动  ·  A = 攻击移动  ·  1-5 升级  ·  6 = 10 兵建塔  ·  G = 观战  ·  M = 静音  ·  R 重开', 16, H - 40);
-  ctx.fillStyle = 'rgba(255,255,255,.35)';
-  ctx.fillText('鼠标贴屏幕边缘滚地图  ·  点小地图瞬移  ·  旗子和基地都会产兵  ·  基地光环内射程更远、更抗打', 16, H - 20);
+  const compactUI = H < 560;
+  if (!compactUI){
+    ctx.fillStyle = 'rgba(255,255,255,.55)';
+    ctx.font = '13px system-ui, "Microsoft YaHei", sans-serif';
+    ctx.fillText('左键拖框选  ·  空格全选  ·  右键移动  ·  A = 攻击移动  ·  1-5 升级  ·  6 = 10 兵建塔  ·  G = 观战  ·  M = 静音  ·  R 重开', 16, H - 40);
+    ctx.fillStyle = 'rgba(255,255,255,.35)';
+    ctx.fillText('鼠标贴屏幕边缘滚地图  ·  点小地图瞬移  ·  旗子和基地都会产兵  ·  基地光环内射程更远、更抗打', 16, H - 20);
+  } else {
+    ctx.fillStyle = 'rgba(255,255,255,.4)';
+    ctx.font = '11px system-ui, "Microsoft YaHei", sans-serif';
+    ctx.fillText('单指点选/移动 · 长拖框选 · 双指滚地图 · 倾斜手机滚屏', 16, H - 12);
+  }
 
   drawUpgradePanel();
 }
@@ -2441,8 +2455,7 @@ function isVisible(u){
 
 // 战争迷雾：自己兵有小人视野，基地塔有一大圈视野
 function drawFog(){
-  const dpr = window.devicePixelRatio || 1;
-  fogCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  fogCtx.setTransform(DPR * FOG_SCALE, 0, 0, DPR * FOG_SCALE, 0, 0);
   fogCtx.clearRect(0, 0, W, H);
   fogCtx.fillStyle = 'rgba(4,6,10,0.82)';
   fogCtx.fillRect(0, 0, W, H);
