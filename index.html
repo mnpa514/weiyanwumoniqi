@@ -10,8 +10,11 @@
 <link rel="manifest" href="manifest.json">
 <title>魏彦吾模拟器</title>
 <style>
-  html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#0d1117}
-  canvas{display:block;position:fixed;inset:0;cursor:default}
+  html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#0d1117;
+    overscroll-behavior:none;touch-action:none;-webkit-user-select:none;user-select:none;
+    -webkit-tap-highlight-color:transparent}
+  canvas{display:block;position:fixed;inset:0;cursor:default;touch-action:none;
+    -webkit-user-select:none;user-select:none}
 </style>
 </head>
 <body>
@@ -2903,8 +2906,8 @@ function drawResult(){
 
 // ---------------- 输入 ----------------
 function screenPos(e){
-  const r = cvs.getBoundingClientRect();
-  return { x: e.clientX - r.left, y: e.clientY - r.top };
+  // canvas 是 fixed inset:0 铺满窗口，clientX/Y 就是画布坐标
+  return { x: e.clientX, y: e.clientY };
 }
 
 // ---------------- 重力感应滚屏 ----------------
@@ -2949,8 +2952,8 @@ function updateGyroCam(dt){
   else if (ang === -90 || ang === 270){ const t0 = ax; ax = ay; ay = -t0; }
 
   if (ax || ay){
-    camX += ax * GYRO.speed * dt;
-    camY += ay * GYRO.speed * dt;
+    camX -= ax * GYRO.speed * dt;
+    camY -= ay * GYRO.speed * dt;
     clampCam();
   }
 }
@@ -2962,8 +2965,7 @@ let tStartSP = null;
 let tPanLast = null;
 
 function tp(t){
-  const r = cvs.getBoundingClientRect();
-  return { x: t.clientX - r.left, y: t.clientY - r.top };
+  return { x: t.clientX, y: t.clientY };
 }
 
 function touchTap(sp){
@@ -3064,6 +3066,18 @@ cvs.addEventListener('touchstart', e => {
   if (e.touches.length !== 1) return;
 
   const sp = tp(e.touches[0]);
+
+  // 标题页的难度条：按住就能拖
+  if (gameState === 'title'){
+    const sl = sliderRect();
+    if (sp.y >= sl.y - 30 && sp.y <= sl.y + 30 && sp.x >= sl.x - 20 && sp.x <= sl.x + sl.w + 20){
+      tMode = 'diff';
+      tStartSP = sp;
+      setDifficulty((sp.x - sl.x) / sl.w * DIFF_MAX);
+      return;
+    }
+  }
+
   tMode = 'tap';
   tStartT = performance.now();
   tStartSP = sp;
@@ -3092,6 +3106,13 @@ cvs.addEventListener('touchmove', e => {
     return;
   }
 
+  if (tMode === 'diff'){
+    const sp = tp(e.touches[0]);
+    const sl = sliderRect();
+    setDifficulty((sp.x - sl.x) / sl.w * DIFF_MAX);
+    return;
+  }
+
   if (tMode !== 'tap' && tMode !== 'drag') return;
   if (e.touches.length !== 1 || !tStartSP) return;
   const sp = tp(e.touches[0]);
@@ -3107,6 +3128,12 @@ cvs.addEventListener('touchmove', e => {
 
 cvs.addEventListener('touchend', e => {
   e.preventDefault();
+
+  if (tMode === 'diff'){
+    tMode = null;
+    tStartSP = null;
+    return;
+  }
 
   if (tMode === 'pan'){ 
     if (e.touches.length === 0){ tMode = null; tPanLast = null; }
