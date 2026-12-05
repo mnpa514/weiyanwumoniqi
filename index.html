@@ -185,7 +185,7 @@ function sfxClick(){
 }
 let W = 0, H = 0;
 let DPR = 1;
-const FOG_SCALE = 0.35;
+const FOG_SCALE = 0.2;
 let booted = false;
 
 function resize(){
@@ -236,7 +236,7 @@ let intelTimer = 0;           // 局势检查间隔
 let lastIntel = '';           // 上一次播报的类型
 let lastIntelAt = -99;        // 上一次播报的时间
 const TITLE = { name: '魏彦吾模拟器' };
-const GAME_VERSION = 'v1.6';
+const GAME_VERSION = 'v2.1';
 const FLAG_SPAWN_TIME = 15;   // 旗帜每 15 秒产一个单位
 const CAPTURE_SPEED = 30;     // 每秒占领进度
 const FLAG_COUNT = 10;        // 旗帜数量
@@ -309,6 +309,7 @@ let autoPlay = false;
 let autoTimer = 0;
 let replay = null;
 let stats = { pLost: 0, eLost: 0, pCap: 0, eCap: 0 };
+let playerKills = 0;
 let replayTimer = 0;
 
 // 战报：记下这局发生过什么，结束后导出成 json
@@ -665,6 +666,7 @@ function restart(){
   drag = null;
   attackPending = false;
   stats = { pLost: 0, eLost: 0, pCap: 0, eCap: 0 };
+  playerKills = 0;
   enemyTimer = 0;
   enemyPush = false;
   enemyPushStart = 0;
@@ -857,7 +859,16 @@ function fire(a, b){
     b.hp = 0;
     if (!b.isTower){
       if (b.team === PLAYER) stats.pLost++;
-      else stats.eLost++;
+      else {
+        stats.eLost++;
+        // 击杀累计：每 15 个换 1 点升级
+        playerKills++;
+        if (playerKills % 15 === 0){
+          upgradePoints[PLAYER]++;
+          broadcast('【军情】累计歼敌 ' + playerKills + '，指挥点 +1', 'good');
+          sfxUpgrade();
+        }
+      }
       if (Math.random() < 0.35) sfxDeath();
     }
     if (gameState === 'playing' && !autoPlay){
@@ -1902,10 +1913,12 @@ function updateBaseHeal(dt){
 // ---------------- 绘制 ----------------
 function drawGrid(){
   const g = 48;
+  // 这里在 ctx.scale(camZoom) 之内画，用的是世界坐标，不是屏幕像素
+  const vw = W / camZoom, vh = H / camZoom;
   const x0 = Math.floor(camX / g) * g;
   const y0 = Math.floor(camY / g) * g;
-  const x1 = camX + W;
-  const y1 = camY + H;
+  const x1 = camX + vw;
+  const y1 = camY + vh;
 
   // 地面：放大平铺 + 每块不同明暗，打乱重复感
   if (IMG.ground && IMG.ground.complete && IMG.ground.naturalWidth){
@@ -1927,10 +1940,7 @@ function drawGrid(){
     }
   }
 
-  // 指挥终端那一层：整体压暗 + 网格
-  ctx.fillStyle = 'rgba(6,14,22,.42)';
-  ctx.fillRect(camX, camY, W, H);
-
+  // 网格线（迷雾关着，地形不压暗了）
   ctx.strokeStyle = 'rgba(120,180,255,.13)';
   ctx.lineWidth = 1;
   ctx.beginPath();
@@ -2460,30 +2470,9 @@ function isVisible(u){
   return false;
 }
 
-// 战争迷雾：自己兵有小人视野，基地塔有一大圈视野
+// 战争迷雾：暂时停用，先把渲染性能测清楚，之后重写
 function drawFog(){
-  fogCtx.setTransform(DPR * FOG_SCALE, 0, 0, DPR * FOG_SCALE, 0, 0);
-  fogCtx.clearRect(0, 0, W, H);
-  fogCtx.fillStyle = 'rgba(4,6,10,0.82)';
-  fogCtx.fillRect(0, 0, W, H);
-  fogCtx.globalCompositeOperation = 'destination-out';
-
-  for (const u of units){
-    if (u.team !== PLAYER || u.dead) continue;
-    const sx = (u.x - camX) * camZoom, sy = (u.y - camY) * camZoom;
-    const r = u.isTower ? 520 : 175;
-    if (sx < -r || sy < -r || sx > W + r || sy > H + r) continue;
-    const g = fogCtx.createRadialGradient(sx, sy, r * 0.6, sx, sy, r);
-    g.addColorStop(0, 'rgba(0,0,0,1)');
-    g.addColorStop(1, 'rgba(0,0,0,0)');
-    fogCtx.fillStyle = g;
-    fogCtx.beginPath();
-    fogCtx.arc(sx, sy, r, 0, Math.PI * 2);
-    fogCtx.fill();
-  }
-
-  fogCtx.globalCompositeOperation = 'source-over';
-  ctx.drawImage(fogCvs, 0, 0, W, H);
+  return;
 }
 
 function broadcast(text, kind){
@@ -2593,9 +2582,12 @@ function drawTitle(){
   ctx.rect(L.px, L.py, L.pw, L.ph);
   ctx.clip();
   if (img && img.complete && img.naturalWidth){
-    const sc = Math.max(L.pw / img.width, L.ph / img.height);
-    const dw = img.width * sc, dh = img.height * sc;
-    ctx.drawImage(img, L.px + (L.pw - dw) / 2, L.py + (L.ph - dh) / 2, dw, dh);
+    // 原图底部有生成工具的水印，裁掉下面 8%
+    const sh = img.height * 0.92;
+    const sc = Math.max(L.pw / img.width, L.ph / sh);
+    const dw = img.width * sc, dh = sh * sc;
+    ctx.drawImage(img, 0, 0, img.width, sh,
+      L.px + (L.pw - dw) / 2, L.py + (L.ph - dh) / 2, dw, dh);
   }
   // 谍报滤镜：青绿 + 扫描线
   ctx.fillStyle = 'rgba(16,54,42,.42)';
@@ -2688,7 +2680,8 @@ function drawBroadcasts(){
   const list = broadcasts.slice(-10);
   ctx.textAlign = 'right';
   ctx.textBaseline = 'alphabetic';
-  let y = 340;   // 底部锚点：新消息从这儿往上顶
+  // 底部锚点：手机上抬高，避开小地图和升级面板
+  let y = (H < 560) ? (H - 210) : 340;
   for (let i = list.length - 1; i >= 0; i--){
     const b = list[i];
     const a = Math.min(1, b.life / 1.6);
@@ -2737,16 +2730,12 @@ function draw(){
   drawFlags();
   ctx.restore();
 
-  // 雾层盖在地形上
-  drawFog();
-
-  // 单位画在雾上面：敌人在没视野的地方直接不画
+  // 单位
   ctx.save();
   ctx.scale(camZoom, camZoom);
   ctx.translate(-camX, -camY);
   for (const u of units){
     if (u.dead) continue;
-    if (u.team === ENEMY && !isVisible(u)) continue;
     drawUnit(u);
   }
   drawEffects();
