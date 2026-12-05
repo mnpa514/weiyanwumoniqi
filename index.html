@@ -229,6 +229,7 @@ let intelTimer = 0;           // 局势检查间隔
 let lastIntel = '';           // 上一次播报的类型
 let lastIntelAt = -99;        // 上一次播报的时间
 const TITLE = { name: '魏彦吾模拟器' };
+const GAME_VERSION = 'v1.3';
 const FLAG_SPAWN_TIME = 15;   // 旗帜每 15 秒产一个单位
 const CAPTURE_SPEED = 30;     // 每秒占领进度
 const FLAG_COUNT = 10;        // 旗帜数量
@@ -2340,6 +2341,14 @@ function drawUpgradePanel(){
   const x0 = 16;
   const y0 = H - 128;
 
+  // 右下角版本号，随时能确认更新到没
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'alphabetic';
+  ctx.font = '11px ui-monospace, Consolas, monospace';
+  ctx.fillStyle = 'rgba(120,255,184,.45)';
+  ctx.fillText(GAME_VERSION, W - 12, H - 10);
+  ctx.textAlign = 'left';
+
   ctx.textAlign = 'left';
   ctx.textBaseline = 'alphabetic';
   ctx.font = '11px ui-monospace, Consolas, monospace';
@@ -2643,6 +2652,13 @@ function drawTitle(){
     ctx.font = '11px system-ui, "Microsoft YaHei", sans-serif';
     ctx.fillText('著作权所有：海猫　·　制作社团：水獭馆　·　程序员：一条蓝色大肥鱼', W / 2, H - 30);
   }
+
+  // 版本号：永远显示，好确认有没有更新到
+  ctx.textAlign = 'right';
+  ctx.fillStyle = 'rgba(120,255,184,.55)';
+  ctx.font = (compact ? 10 : 11) + 'px ui-monospace, Consolas, monospace';
+  ctx.fillText(GAME_VERSION, W - 14, compact ? H - 8 : H - 10);
+  ctx.textAlign = 'center';
 }
 
 function drawBroadcasts(){
