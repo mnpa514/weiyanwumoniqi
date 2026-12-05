@@ -23,7 +23,7 @@
 'use strict';
 
 const cvs = document.getElementById('game');
-const ctx = cvs.getContext('2d');
+let ctx = cvs.getContext('2d');
 const fogCvs = document.createElement('canvas');
 const fogCtx = fogCvs.getContext('2d');
 
@@ -197,8 +197,8 @@ function resize(){
   DPR = dpr;
   W = window.innerWidth;
   H = window.innerHeight;
-  // 小屏（手机横屏）拉远镜头，多看到点地图
-  camZoom = (H < 560) ? 0.72 : 1;
+  // 视野高度统一成 800 世界单位：手机和平板看到的高度一样，只是整体更小
+  camZoom = Math.max(0.32, Math.min(2.2, H / 800));
   cvs.width = Math.round(W * dpr);
   cvs.height = Math.round(H * dpr);
   cvs.style.width = W + 'px';
@@ -236,7 +236,7 @@ let intelTimer = 0;           // 局势检查间隔
 let lastIntel = '';           // 上一次播报的类型
 let lastIntelAt = -99;        // 上一次播报的时间
 const TITLE = { name: '魏彦吾模拟器' };
-const GAME_VERSION = 'v2.1';
+const GAME_VERSION = 'v2.2';
 const FLAG_SPAWN_TIME = 15;   // 旗帜每 15 秒产一个单位
 const CAPTURE_SPEED = 30;     // 每秒占领进度
 const FLAG_COUNT = 10;        // 旗帜数量
@@ -282,6 +282,7 @@ let units = [];
 let effects = [];
 let flags = [];
 let walls = [];
+let terrainCache = null;   // 地形预渲染缓存
 let baseTimer = { 0: 0, 1: 0 };
 let upgrades = freshUpgrades();
 let upgradePoints = { 0: 5, 1: 5 };
@@ -482,6 +483,7 @@ function makeFlag(x, y){
 // 随机地形：中间撒一堆墙，别压基地、别叠在一起
 function genWalls(){
   walls = [];
+  terrainCache = null;
   const tries = 10 + Math.floor(Math.random() * 5);
   for (let i = 0; i < tries; i++){
     const horiz = Math.random() < 0.5;
@@ -1911,22 +1913,34 @@ function updateBaseHeal(dt){
 }
 
 // ---------------- 绘制 ----------------
+// ---------------- 地形缓存：地面、墙、网格都是静态的，只渲染一次 ----------------
+function buildTerrainCache(){
+  const cv = document.createElement('canvas');
+  cv.width = WORLD_W;
+  cv.height = WORLD_H;
+  const tc = cv.getContext('2d');
+
+  const realCtx = ctx;
+  ctx = tc;
+  drawGrid();
+  drawWalls();
+  ctx = realCtx;
+
+  terrainCache = cv;
+}
+
 function drawGrid(){
   const g = 48;
-  // 这里在 ctx.scale(camZoom) 之内画，用的是世界坐标，不是屏幕像素
-  const vw = W / camZoom, vh = H / camZoom;
-  const x0 = Math.floor(camX / g) * g;
-  const y0 = Math.floor(camY / g) * g;
-  const x1 = camX + vw;
-  const y1 = camY + vh;
+  // 只在构建地形缓存时调用，一次画满整个世界
+  const x0 = 0, y0 = 0;
+  const x1 = WORLD_W;
+  const y1 = WORLD_H;
 
   // 地面：放大平铺 + 每块不同明暗，打乱重复感
   if (IMG.ground && IMG.ground.complete && IMG.ground.naturalWidth){
     const T = 420;
-    const tx0 = Math.floor(camX / T) * T;
-    const ty0 = Math.floor(camY / T) * T;
-    for (let x = tx0; x < x1 + T; x += T){
-      for (let y = ty0; y < y1 + T; y += T){
+    for (let x = 0; x < x1; x += T){
+      for (let y = 0; y < y1; y += T){
         ctx.drawImage(IMG.ground, x, y, T, T);
         // 用坐标算一个稳定的明暗偏移，同一块每次都一样
         const n = Math.sin(x * 0.011) * Math.cos(y * 0.017);
@@ -2720,12 +2734,13 @@ function draw(){
   ctx.fillStyle = '#0d1117';
   ctx.fillRect(0, 0, W, H);
 
-  // 地形：始终可见，只是暗一点
+  // 地形：预渲染好的整张世界图，一次贴上来
+  if (!terrainCache) buildTerrainCache();
+
   ctx.save();
   ctx.scale(camZoom, camZoom);
   ctx.translate(-camX, -camY);
-  drawGrid();
-  drawWalls();
+  ctx.drawImage(terrainCache, 0, 0);
   drawBases();
   drawFlags();
   ctx.restore();
