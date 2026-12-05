@@ -244,6 +244,8 @@ let net = {
   peer: null,
   conn: null,
   linked: false,
+  isHost: false,
+  peerId: '',
   myId: '',
   latency: null,
   error: ''
@@ -254,7 +256,7 @@ let intelTimer = 0;           // 局势检查间隔
 let lastIntel = '';           // 上一次播报的类型
 let lastIntelAt = -99;        // 上一次播报的时间
 const TITLE = { name: '魏彦吾模拟器' };
-const GAME_VERSION = 'v5.2';
+const GAME_VERSION = 'v5.3';
 const FLAG_SPAWN_TIME = 15;   // 旗帜每 15 秒产一个单位
 const CAPTURE_SPEED = 30;     // 每秒占领进度
 const FLAG_COUNT = 10;        // 旗帜数量
@@ -818,6 +820,8 @@ function layout(sel, tx, ty){
 }
 
 function orderMove(sel, tx, ty){
+  // 客机把命令转给主机，本地也先动一下（主机状态回来会纠正）
+  if (net.linked && !net.isHost) netSendInput({ a: 'mv', x: Math.round(tx), y: Math.round(ty) });
   const pts = layout(sel, tx, ty);
   sel.forEach((u, i) => {
     u.target = null;
@@ -1679,6 +1683,7 @@ function aiUpgrade(){
 }
 
 function tryUpgrade(idx){
+  if (net.linked && !net.isHost){ netSendInput({ a: 'up', i: idx }); return; }
   const key = UPGRADE_KEYS[idx];
   if (!key) return;
   const up = upgrades[PLAYER];
@@ -1789,6 +1794,7 @@ function pointInWall(x, y, pad){
 
 // 五个兵合成一座野外塔
 function tryBuildTower(){
+  if (net.linked && !net.isHost){ netSendInput({ a: 'tower' }); return; }
   if (winner !== null) return;
   const sel = selectedPlayerUnits();
   if (sel.length < TOWER_COST) return;
@@ -1880,6 +1886,10 @@ function update(dt){
   if (sfxShotCd > 0) sfxShotCd -= dt;
   updateCamera(dt);
   updateGyroCam(dt);
+  netSyncHost(dt);
+
+  // 客机只负责渲染，逻辑全在主机那边跑
+  if (net.linked && !net.isHost) return;
   enemyAI(dt);
   for (const u of units) if (!u.dead) updateUnit(u, dt);
 
@@ -2558,6 +2568,7 @@ function startGame(){
   for (const k of UPGRADE_KEYS) upgrades[ENEMY][k] = diffRoll[k] || 0;
   applyTowerUpgrades();
   gameState = 'playing';
+  if (net.linked && net.isHost && net.conn){ try { net.conn.send({ t: 'go' }); } catch (e){} }
   broadcast('【军情】发现一座乌萨斯移动城市正在向我方接近', 'warn');
   broadcast('【军情】目标识别：N' + difficulty, 'warn');
 }
@@ -3155,7 +3166,7 @@ function drawLobby(){
   ctx.font = (compact ? 12 : 14) + 'px system-ui, "Microsoft YaHei", sans-serif';
   if (net.linked){
     ctx.fillStyle = 'rgba(125,255,184,.9)';
-    ctx.fillText('已连上对手' + (net.latency !== null ? '  ·  延迟 ' + net.latency + 'ms' : ''), mr.x, mr.y + mr.h + 24);
+    ctx.fillText('已连上对手' + (net.latency !== null ? '  ·  延迟 ' + net.latency + 'ms' : '') + (net.isHost ? '  ·  你是主机' : '  ·  你是客机'), mr.x, mr.y + mr.h + 24);
   } else if (net.error){
     ctx.fillStyle = 'rgba(255,140,120,.85)';
     ctx.fillText(net.error, mr.x, mr.y + mr.h + 24);
@@ -3293,7 +3304,119 @@ function backToTitle(){
   netDisconnect();
   gameState = 'title';
 }
-// ---------------- 网络：PeerJS 点对点 ----------------
+// ---------------- 联机同步 ----------------
+// 约定：房间号字符串小的当主机。主机跑逻辑并广播快照，客户端只渲染和发指令。
+let syncTimer = 0;
+
+function decideHost(){
+  if (!net.myId || !net.peerId) return;
+  net.isHost = (net.myId < net.peerId);
+  net.error = net.isHost ? '你是主机' : '你是客机';
+}
+
+function packState(){
+  return {
+    t: 's',
+    tm: gameTime,
+    w: winner,
+    u: units.map(u => [
+      Math.round(u.x), Math.round(u.y), Math.round(u.hp),
+      u.team,
+      u.isTower ? (u.isBaseTower ? 2 : 1) : 0,
+      u.selected ? 1 : 0,
+      u.dead ? 1 : 0,
+      Math.round((u.facing || 0) * 100),
+      Math.round((u.aim || 0) * 100)
+    ]),
+    f: flags.map(f => [f.owner, Math.round(f.progress || 0), Math.round(f.x), Math.round(f.y)]),
+    p: [upgradePoints[0], upgradePoints[1]],
+    g: [Object.assign({}, upgrades[0]), Object.assign({}, upgrades[1])],
+    pts: stats
+  };
+}
+
+function applyState(s){
+  gameTime = s.tm;
+  winner = s.w;
+  stats = s.pts || stats;
+
+  // 按数量对齐单位
+  const n = s.u.length;
+  if (units.length !== n){
+    // 重建
+    const old = units.slice();
+    units = s.u.map((a) => {
+      const u = {
+        x: a[0], y: a[1], hp: a[2], maxHp: 100, team: a[3],
+        isTower: a[4] > 0, isBaseTower: a[4] === 2,
+        r: a[4] === 2 ? 26 : (a[4] === 1 ? 24 : 11),
+        selected: !!a[5], dead: !!a[6],
+        facing: a[7] / 100, aim: a[8] / 100,
+        speed: 0, range: 150, dmg: 10, cd: 0,
+        target: null, moveTo: null, mode: 'idle',
+        seed: Math.random() * 6.28, lastCombat: 0,
+        retreating: false, retreatOverride: false, flagPref: 0
+      };
+      return u;
+    });
+    applyTowerUpgrades();
+  } else {
+    for (let i = 0; i < n; i++){
+      const a = s.u[i], u = units[i];
+      u.x = a[0]; u.y = a[1]; u.hp = a[2]; u.team = a[3];
+      u.selected = !!a[5]; u.dead = !!a[6];
+      u.facing = a[7] / 100; u.aim = a[8] / 100;
+    }
+  }
+
+  if (flags.length !== s.f.length){
+    flags = s.f.map((a, i) => ({
+      x: a[2], y: a[3], r: 42, owner: a[0], progress: a[1],
+      cap: null, spawnTimer: 0, idx: i + 1
+    }));
+  } else {
+    for (let i = 0; i < flags.length; i++){
+      flags[i].owner = s.f[i][0];
+      flags[i].progress = s.f[i][1];
+      flags[i].x = s.f[i][2];
+      flags[i].y = s.f[i][3];
+    }
+  }
+  upgradePoints[0] = s.p[0];
+  upgradePoints[1] = s.p[1];
+  upgrades[0] = s.g[0];
+  upgrades[1] = s.g[1];
+}
+
+function runRemoteInput(msg){
+  if (!net.isHost) return;
+  if (msg.a === 'up'){ tryUpgrade(msg.i | 0); return; }
+  if (msg.a === 'tower'){ tryBuildTower(); return; }
+  if (msg.a === 'sel'){
+    if (Array.isArray(msg.ids)){
+      units.forEach((u, i) => { u.selected = msg.ids.indexOf(i) >= 0; });
+    }
+    return;
+  }
+  if (msg.a === 'mv'){
+    const sel = units.filter(u => u.selected && u.team === PLAYER && !u.dead && !u.isTower);
+    if (sel.length) orderMove(sel, msg.x, msg.y);
+    return;
+  }
+}
+function netSyncHost(dt){
+  if (!net.linked || !net.isHost) return;
+  if (gameState !== 'playing') return;
+  syncTimer -= dt;
+  if (syncTimer > 0) return;
+  syncTimer = 0.08;
+  try { net.conn.send(packState()); } catch (e){}
+}
+
+function netSendInput(obj){
+  if (!net.linked || net.isHost || !net.conn) return;
+  try { net.conn.send(Object.assign({ t: 'i' }, obj)); } catch (e){}
+}
 function netConnect(){
   if (net.peer || net.connected) return;
   if (typeof Peer === 'undefined'){
@@ -3339,22 +3462,33 @@ function setupConn(conn){
     net.peerName = '已连接';
     net.error = '';
     net.latency = null;
-    // 测延迟
+    // 互换身份，ID 小的当主机
+    try { conn.send({ t: 'hi', id: net.myId, name: net.name }); } catch (e){}
     net.pingTimer = setInterval(() => {
       if (net.conn && net.conn.open) net.conn.send({ t: 'ping', ts: Date.now() });
     }, 1500);
     net.conn.send({ t: 'ping', ts: Date.now() });
+    setTimeout(decideHost, 300);
   });
   conn.on('data', (msg) => {
     if (!msg || typeof msg !== 'object') return;
     if (msg.t === 'ping'){ try { conn.send({ t: 'pong', ts: msg.ts }); } catch (e){} return; }
     if (msg.t === 'pong'){ net.latency = Date.now() - msg.ts; return; }
-    if (msg.t === 'hello'){ net.peerName = msg.name || '对手'; return; }
+    if (msg.t === 'hi'){
+      net.peerId = msg.id || '';
+      if (msg.name) net.peerName = msg.name;
+      decideHost();
+      return;
+    }
+    if (msg.t === 's'){ applyState(msg); return; }
+    if (msg.t === 'i'){ runRemoteInput(msg); return; }
+    if (msg.t === 'go'){ if (!net.isHost){ gameState = 'playing'; net.error = ''; } return; }
     if (net.onData) net.onData(msg);
   });
   conn.on('close', () => {
     net.linked = false;
     net.peerName = '';
+    net.isHost = false;
     if (net.pingTimer){ clearInterval(net.pingTimer); net.pingTimer = null; }
   });
   conn.on('error', () => {
