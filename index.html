@@ -245,6 +245,7 @@ let net = {
   conn: null,
   linked: false,
   isHost: false,
+  stateCount: 0,
   peerId: '',
   myId: '',
   latency: null,
@@ -256,7 +257,7 @@ let intelTimer = 0;           // 局势检查间隔
 let lastIntel = '';           // 上一次播报的类型
 let lastIntelAt = -99;        // 上一次播报的时间
 const TITLE = { name: '魏彦吾模拟器' };
-const GAME_VERSION = 'v5.3';
+const GAME_VERSION = 'v5.4';
 const FLAG_SPAWN_TIME = 15;   // 旗帜每 15 秒产一个单位
 const CAPTURE_SPEED = 30;     // 每秒占领进度
 const FLAG_COUNT = 10;        // 旗帜数量
@@ -2430,7 +2431,7 @@ function drawUpgradePanel(){
   ctx.textBaseline = 'alphabetic';
   ctx.font = '11px ui-monospace, Consolas, monospace';
   ctx.fillStyle = 'rgba(125,255,184,.9)';
-  ctx.fillText('SYS.UPGRADE  //  点数 ' + pts + '  ·  敌 ' + upgradePoints[ENEMY], x0, y0 - 10);
+  ctx.fillText('SYS.UPGRADE  //  点数 ' + pts + '  ·  敌 ' + upgradePoints[ENEMY] + (net.linked ? '   [' + (net.isHost ? '主机' : '客机') + ' 单位' + units.length + ' 包' + (net.stateCount || 0) + ']' : ''), x0, y0 - 10);
 
   for (let i = 0; i < UPGRADE_KEYS.length; i++){
     const key = UPGRADE_KEYS[i];
@@ -3336,6 +3337,7 @@ function packState(){
 }
 
 function applyState(s){
+  net.stateCount = (net.stateCount || 0) + 1;
   gameTime = s.tm;
   winner = s.w;
   stats = s.pts || stats;
