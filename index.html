@@ -257,7 +257,7 @@ let intelTimer = 0;           // 局势检查间隔
 let lastIntel = '';           // 上一次播报的类型
 let lastIntelAt = -99;        // 上一次播报的时间
 const TITLE = { name: '魏彦吾模拟器' };
-const GAME_VERSION = 'v5.4';
+const GAME_VERSION = 'v5.6';
 const FLAG_SPAWN_TIME = 15;   // 旗帜每 15 秒产一个单位
 const CAPTURE_SPEED = 30;     // 每秒占领进度
 const FLAG_COUNT = 10;        // 旗帜数量
@@ -3060,6 +3060,11 @@ function lobbyJoinRect(){
   return { x: r.x + r.w + 10, y: r.y, w: 92, h: r.h };
 }
 
+function lobbyStartRect(){
+  const mr = lobbyMyIdRect();
+  return { x: mr.x, y: mr.y + mr.h + 44, w: 190, h: 46 };
+}
+
 function lobbyBackRect(){
   return { x: 16, y: H - (H < 560 ? 46 : 60), w: 110, h: 38 };
 }
@@ -3167,10 +3172,28 @@ function drawLobby(){
   ctx.font = (compact ? 12 : 14) + 'px system-ui, "Microsoft YaHei", sans-serif';
   if (net.linked){
     ctx.fillStyle = 'rgba(125,255,184,.9)';
-    ctx.fillText('已连上对手' + (net.latency !== null ? '  ·  延迟 ' + net.latency + 'ms' : '') + (net.isHost ? '  ·  你是主机' : '  ·  你是客机'), mr.x, mr.y + mr.h + 24);
+    const roleTxt = net.peerId ? (net.isHost ? '主机' : '客机') : '未判定';
+    ctx.fillText('已连上  ·  ' + (net.latency !== null ? net.latency + 'ms' : '...') + '  ·  ' + roleTxt + '  ·  对方 ' + (net.peerId || '?'), mr.x, mr.y + mr.h + 24);
   } else if (net.error){
     ctx.fillStyle = 'rgba(255,140,120,.85)';
     ctx.fillText(net.error, mr.x, mr.y + mr.h + 24);
+  }
+
+  // ---- 开始作战 ----
+  if (net.linked){
+    const sr = lobbyStartRect();
+    const shv = mouseX >= sr.x && mouseX <= sr.x + sr.w && mouseY >= sr.y && mouseY <= sr.y + sr.h;
+    ctx.beginPath();
+    ctx.roundRect(sr.x, sr.y, sr.w, sr.h, 6);
+    ctx.fillStyle = shv ? 'rgba(40,100,70,.95)' : 'rgba(24,54,40,.9)';
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(125,255,184,.6)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#8dffc0';
+    ctx.font = 'bold ' + (compact ? 15 : 17) + 'px system-ui, "Microsoft YaHei", sans-serif';
+    ctx.fillText('开始作战', sr.x + sr.w / 2, sr.y + sr.h / 2 + 6);
   }
 
   // ---- 说明 ----
@@ -3217,6 +3240,14 @@ function lobbyTap(sp){
     lobbyTargetFocus = true; lobbyFocus = false; return;
   }
   lobbyFocus = false; lobbyTargetFocus = false;
+  // 开始作战
+  if (net.linked){
+    const sr = lobbyStartRect();
+    if (sp.x >= sr.x && sp.x <= sr.x + sr.w && sp.y >= sr.y && sp.y <= sr.y + sr.h){
+      startGame();
+      return;
+    }
+  }
   // 连接
   const jr = lobbyJoinRect();
   if (sp.x >= jr.x && sp.x <= jr.x + jr.w && sp.y >= jr.y && sp.y <= jr.y + jr.h){
@@ -3484,7 +3515,7 @@ function setupConn(conn){
     }
     if (msg.t === 's'){ applyState(msg); return; }
     if (msg.t === 'i'){ runRemoteInput(msg); return; }
-    if (msg.t === 'go'){ if (!net.isHost){ gameState = 'playing'; net.error = ''; } return; }
+    if (msg.t === 'go'){ if (!net.isHost && gameState !== 'playing'){ startGame(); } return; }
     if (net.onData) net.onData(msg);
   });
   conn.on('close', () => {
