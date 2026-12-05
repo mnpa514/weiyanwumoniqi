@@ -1833,6 +1833,7 @@ function update(dt){
   animTime += dt;
   if (sfxShotCd > 0) sfxShotCd -= dt;
   updateCamera(dt);
+  updateGyroCam(dt);
   enemyAI(dt);
   for (const u of units) if (!u.dead) updateUnit(u, dt);
 
@@ -2466,11 +2467,23 @@ function titleLayout(){
 
 function startBtnRect(){
   const L = titleLayout();
-  return { x: L.lx - 130, y: H * 0.70, w: 260, h: 58 };
+  const compact = H < 560;
+  return {
+    x: L.lx - (compact ? 100 : 130),
+    y: compact ? H * 0.77 : H * 0.70,
+    w: compact ? 200 : 260,
+    h: compact ? 46 : 58
+  };
 }
 
 function startGame(){
   initAudio();
+  // iOS 要在点击里申请传感器权限
+  if (typeof DeviceOrientationEvent !== 'undefined' &&
+      typeof DeviceOrientationEvent.requestPermission === 'function'){
+    DeviceOrientationEvent.requestPermission().catch(() => {});
+  }
+  setTimeout(calibGyro, 400);   // 等传感器读到数据再定基准
   restart();
   // 难度：敌人开局就带这么多升级
   for (const k of UPGRADE_KEYS) upgrades[ENEMY][k] = diffRoll[k] || 0;
@@ -2487,6 +2500,7 @@ function sliderRect(){
 
 function drawTitle(){
   const L = titleLayout();
+  const compact = H < 560;
 
   ctx.fillStyle = '#05090f';
   ctx.fillRect(0, 0, W, H);
@@ -2513,13 +2527,13 @@ function drawTitle(){
   ctx.shadowColor = 'rgba(120,200,255,.5)';
   ctx.shadowBlur = 22;
   ctx.fillStyle = '#eaf4ff';
-  ctx.font = 'bold 46px system-ui, "Microsoft YaHei", sans-serif';
-  ctx.fillText(TITLE.name, L.lx, H * 0.585);
+  ctx.font = 'bold ' + (compact ? 32 : 46) + 'px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillText(TITLE.name, L.lx, compact ? H * 0.60 : H * 0.585);
   ctx.shadowBlur = 0;
 
   ctx.fillStyle = 'rgba(150,190,230,.6)';
-  ctx.font = '11px ui-monospace, Consolas, monospace';
-  ctx.fillText('LUNG MEN GUARD BUREAU  //  DEFENSE COMMAND', L.lx, H * 0.62);
+  ctx.font = (compact ? 9 : 11) + 'px ui-monospace, Consolas, monospace';
+  ctx.fillText('LUNG MEN GUARD BUREAU  //  DEFENSE COMMAND', L.lx, compact ? H * 0.675 : H * 0.62);
 
   // 开始按钮
   const r = startBtnRect();
@@ -2533,8 +2547,8 @@ function drawTitle(){
   ctx.stroke();
 
   ctx.fillStyle = hover ? '#ffffff' : '#cfe9ff';
-  ctx.font = 'bold 21px system-ui, "Microsoft YaHei", sans-serif';
-  ctx.fillText('开始指挥', L.lx, r.y + 37);
+  ctx.font = 'bold ' + (compact ? 18 : 21) + 'px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillText('开始指挥', L.lx, r.y + (compact ? 30 : 37));
 
   // ---------- 右边：难度立绘 ----------
   const even = difficulty - (difficulty % 2);
@@ -2614,14 +2628,16 @@ function drawTitle(){
     ctx.fillText(diffRoll[k] + '/' + UPGRADE_MAX, bx + bw / 2, by + 27);
   }
 
-  // 底部提示 + 版权
-  ctx.fillStyle = 'rgba(130,170,210,.4)';
-  ctx.font = '11px ui-monospace, Consolas, monospace';
-  ctx.fillText('拖动右侧滑块调整难度 · 每次拖动随机重掷升级分配', W / 2, H - 58);
+  // 底部提示 + 版权（小屏藏起来，给难度预览让位）
+  if (!compact){
+    ctx.fillStyle = 'rgba(130,170,210,.4)';
+    ctx.font = '11px ui-monospace, Consolas, monospace';
+    ctx.fillText('拖动右侧滑块调整难度 · 每次拖动随机重掷升级分配', W / 2, H - 58);
 
-  ctx.fillStyle = 'rgba(110,140,175,.3)';
-  ctx.font = '11px system-ui, "Microsoft YaHei", sans-serif';
-  ctx.fillText('著作权所有：海猫　·　制作社团：水獭馆　·　程序员：一条蓝色大肥鱼', W / 2, H - 30);
+    ctx.fillStyle = 'rgba(110,140,175,.3)';
+    ctx.font = '11px system-ui, "Microsoft YaHei", sans-serif';
+    ctx.fillText('著作权所有：海猫　·　制作社团：水獭馆　·　程序员：一条蓝色大肥鱼', W / 2, H - 30);
+  }
 }
 
 function drawBroadcasts(){
@@ -2889,6 +2905,244 @@ function screenPos(e){
   return { x: e.clientX - r.left, y: e.clientY - r.top };
 }
 
+// ---------------- 重力感应滚屏 ----------------
+const GYRO = {
+  on: true,
+  has: false,
+  beta: 0, gamma: 0,
+  baseBeta: 0, baseGamma: 0,
+  deadZone: 6,
+  maxTilt: 22,
+  speed: 820,
+};
+
+function calibGyro(){
+  GYRO.baseBeta = GYRO.beta;
+  GYRO.baseGamma = GYRO.gamma;
+}
+
+function gyroAxis(val, base){
+  const d = val - base;
+  const a = Math.abs(d);
+  if (a < GYRO.deadZone) return 0;
+  const t = Math.min(1, (a - GYRO.deadZone) / (GYRO.maxTilt - GYRO.deadZone));
+  return Math.sign(d) * t * t;
+}
+
+window.addEventListener('deviceorientation', e => {
+  if (e.beta === null || e.gamma === null) return;
+  GYRO.has = true;
+  GYRO.beta = e.beta;
+  GYRO.gamma = e.gamma;
+});
+
+function updateGyroCam(dt){
+  if (!GYRO.on || !GYRO.has) return;
+  let ax = gyroAxis(GYRO.gamma, GYRO.baseGamma);
+  let ay = gyroAxis(GYRO.beta, GYRO.baseBeta);
+
+  // 横屏时前后倾变成左右、左右倾变成上下
+  const ang = (screen.orientation && screen.orientation.angle) || window.orientation || 0;
+  if (ang === 90){ const t0 = ax; ax = -ay; ay = t0; }
+  else if (ang === -90 || ang === 270){ const t0 = ax; ax = ay; ay = -t0; }
+
+  if (ax || ay){
+    camX += ax * GYRO.speed * dt;
+    camY += ay * GYRO.speed * dt;
+    clampCam();
+  }
+}
+
+// ---------------- 触摸 ----------------
+let tMode = null;          // tap | drag | pan
+let tStartT = 0;
+let tStartSP = null;
+let tPanLast = null;
+
+function tp(t){
+  const r = cvs.getBoundingClientRect();
+  return { x: t.clientX - r.left, y: t.clientY - r.top };
+}
+
+function touchTap(sp){
+  // 标题页：开始 / 难度条
+  if (gameState === 'title'){
+    const b = startBtnRect();
+    if (sp.x >= b.x && sp.x <= b.x + b.w && sp.y >= b.y && sp.y <= b.y + b.h){
+      startGame();
+      return;
+    }
+    const sl = sliderRect();
+    if (sp.y >= sl.y - 22 && sp.y <= sl.y + 22 && sp.x >= sl.x - 16 && sp.x <= sl.x + sl.w + 16){
+      setDifficulty((sp.x - sl.x) / sl.w * DIFF_MAX);
+      return;
+    }
+    return;
+  }
+
+  if (winner !== null){
+    const b = backBtnRect();
+    if (sp.x >= b.x && sp.x <= b.x + b.w && sp.y >= b.y && sp.y <= b.y + b.h){
+      toTitle();
+    }
+    return;
+  }
+
+  // 升级面板
+  const panelY = H - 128;
+  if (sp.y >= panelY && sp.y <= panelY + 46 && sp.x >= 16){
+    const idx = Math.floor((sp.x - 16) / 88);
+    const inBtn = (sp.x - 16) - idx * 88 <= 82;
+    if (inBtn){
+      if (idx >= 0 && idx < UPGRADE_KEYS.length){ tryUpgrade(idx); return; }
+      if (idx === UPGRADE_KEYS.length){ tryBuildTower(); return; }
+    }
+  }
+
+  // 小地图
+  const r = mmRect();
+  if (sp.x >= r.x && sp.x <= r.x + r.w && sp.y >= r.y && sp.y <= r.y + r.h){
+    minimapJump(sp.x, sp.y);
+    return;
+  }
+
+  const m = toWorld(sp);
+
+  // 点到自己兵 → 选中
+  let hit = null, bd = Infinity;
+  for (const u of units){
+    if (u.dead || u.team !== PLAYER) continue;
+    if (u.isTower && !u.isBaseTower) continue;
+    const d = Math.hypot(u.x - m.x, u.y - m.y);
+    if (d < u.r + 16 && d < bd){ bd = d; hit = u; }
+  }
+  if (hit){
+    units.forEach(u => { u.selected = false; });
+    hit.selected = true;
+    return;
+  }
+
+  const sel = selectedPlayerUnits();
+  if (sel.length){
+    // 点敌人 → 攻击
+    let foe = null, fd = Infinity;
+    for (const u of units){
+      if (u.dead || u.team !== ENEMY) continue;
+      const d = Math.hypot(u.x - m.x, u.y - m.y);
+      if (d < u.r + 16 && d < fd){ fd = d; foe = u; }
+    }
+    if (foe){
+      sel.forEach(u => { u.target = foe; u.moveTo = null; u.mode = 'attack'; });
+      return;
+    }
+    // 点地面 → 移动
+    const baseTowers = sel.filter(u => u.isBaseTower);
+    for (const t of baseTowers) t.moveTo = { x: m.x, y: m.y };
+    const soldiers = sel.filter(u => !u.isTower);
+    if (soldiers.length) orderMove(soldiers, m.x, m.y);
+    return;
+  }
+
+  units.forEach(u => { u.selected = false; });
+}
+
+cvs.addEventListener('touchstart', e => {
+  e.preventDefault();
+  cvs.style.touchAction = 'none';
+
+  if (e.touches.length === 2){
+    tMode = 'pan';
+    drag = null;
+    tPanLast = {
+      x: (e.touches[0].clientX + e.touches[1].clientX) / 2,
+      y: (e.touches[0].clientY + e.touches[1].clientY) / 2
+    };
+    return;
+  }
+  if (e.touches.length !== 1) return;
+
+  const sp = tp(e.touches[0]);
+  tMode = 'tap';
+  tStartT = performance.now();
+  tStartSP = sp;
+
+  if (gameState === 'playing' && winner === null){
+    const panelY = H - 128;
+    const onUI = (sp.y >= panelY && sp.y <= panelY + 52 && sp.x >= 16);
+    const r = mmRect();
+    const onMM = (sp.x >= r.x && sp.x <= r.x + r.w && sp.y >= r.y && sp.y <= r.y + r.h);
+    if (!onUI && !onMM){
+      drag = { x0: sp.x + camX, y0: sp.y + camY, x1: sp.x + camX, y1: sp.y + camY };
+    }
+  }
+}, { passive: false });
+
+cvs.addEventListener('touchmove', e => {
+  e.preventDefault();
+
+  if (tMode === 'pan' && e.touches.length >= 2){
+    const cx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+    const cy = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+    camX -= (cx - tPanLast.x);
+    camY -= (cy - tPanLast.y);
+    tPanLast = { x: cx, y: cy };
+    clampCam();
+    return;
+  }
+
+  if (tMode !== 'tap' || e.touches.length !== 1 || !tStartSP) return;
+  const sp = tp(e.touches[0]);
+  const dx = sp.x - tStartSP.x, dy = sp.y - tStartSP.y;
+  if (Math.hypot(dx, dy) > 12){
+    tMode = 'drag';
+  }
+  if (tMode === 'drag' && drag){
+    drag.x1 = sp.x + camX;
+    drag.y1 = sp.y + camY;
+  }
+}, { passive: false });
+
+cvs.addEventListener('touchend', e => {
+  e.preventDefault();
+
+  if (tMode === 'pan'){
+    if (e.touches.length === 0){ tMode = null; tPanLast = null; }
+    return;
+  }
+
+  // 标题页的难度条：按住拖动
+  if (tMode === 'drag' && drag && e.touches.length === 0){
+    const w = Math.abs(drag.x1 - drag.x0);
+    const h = Math.abs(drag.y1 - drag.y0);
+    if (w > 8 || h > 8){
+      const left = Math.min(drag.x0, drag.x1), right = Math.max(drag.x0, drag.x1);
+      const top = Math.min(drag.y0, drag.y1), bottom = Math.max(drag.y0, drag.y1);
+      units.forEach(u => { u.selected = false; });
+      units.forEach(u => {
+        if (u.team !== PLAYER || u.dead) return;
+        if (u.isTower && !u.isBaseTower) return;
+        if (u.x >= left && u.x <= right && u.y >= top && u.y <= bottom) u.selected = true;
+      });
+    }
+    drag = null;
+    tMode = null;
+    return;
+  }
+
+  if (tMode === 'tap' && tStartSP && performance.now() - tStartT < 350){
+    touchTap(tStartSP);
+  }
+  drag = null;
+  tMode = null;
+  tStartSP = null;
+}, { passive: false });
+
+cvs.addEventListener('touchcancel', e => {
+  drag = null;
+  tMode = null;
+  tStartSP = null;
+});
+
 function toWorld(p){
   return { x: p.x + camX, y: p.y + camY };
 }
@@ -3105,6 +3359,13 @@ function loop(now){
 }
 diffRoll = rollDifficulty(difficulty);
 requestAnimationFrame(loop);
+
+// PWA：装了就能加到主屏幕、断网也能玩
+if ('serviceWorker' in navigator){
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  });
+}
 </script>
 </body>
 </html>
