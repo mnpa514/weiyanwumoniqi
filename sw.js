@@ -1,4 +1,4 @@
-const CACHE = 'weiyanwu-v1.4';
+const CACHE = 'weiyanwu-v1.6';
 const FILES = [
   './',
   './index.html',

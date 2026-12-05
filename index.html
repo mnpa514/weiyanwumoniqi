@@ -185,7 +185,7 @@ function sfxClick(){
 }
 let W = 0, H = 0;
 let DPR = 1;
-const FOG_SCALE = 0.6;
+const FOG_SCALE = 0.35;
 let booted = false;
 
 function resize(){
@@ -197,6 +197,8 @@ function resize(){
   DPR = dpr;
   W = window.innerWidth;
   H = window.innerHeight;
+  // 小屏（手机横屏）拉远镜头，多看到点地图
+  camZoom = (H < 560) ? 0.72 : 1;
   cvs.width = Math.round(W * dpr);
   cvs.height = Math.round(H * dpr);
   cvs.style.width = W + 'px';
@@ -234,7 +236,7 @@ let intelTimer = 0;           // 局势检查间隔
 let lastIntel = '';           // 上一次播报的类型
 let lastIntelAt = -99;        // 上一次播报的时间
 const TITLE = { name: '魏彦吾模拟器' };
-const GAME_VERSION = 'v1.4';
+const GAME_VERSION = 'v1.6';
 const FLAG_SPAWN_TIME = 15;   // 旗帜每 15 秒产一个单位
 const CAPTURE_SPEED = 30;     // 每秒占领进度
 const FLAG_COUNT = 10;        // 旗帜数量
@@ -286,6 +288,7 @@ let upgradePoints = { 0: 5, 1: 5 };
 let pointTimer = 0;
 let aiUpgradeTimer = 0;
 let camX = 0, camY = 0;
+let camZoom = 1;   // 小屏放大视野：手机 0.72，平板/桌面 1
 let drag = null;
 let attackPending = false;
 let mouse = { x: 0, y: 0 };
@@ -696,18 +699,19 @@ function restart(){
   winner = null;
   replay = { startedAt: Date.now(), snapshots: [], events: [], params: JSON.parse(JSON.stringify(aiParams)) };
   replayTimer = 0;
-  camX = BASE_PLAYER.x - W / 2;
-  camY = BASE_PLAYER.y - H / 2;
+  camX = BASE_PLAYER.x - (W / camZoom) / 2;
+  camY = BASE_PLAYER.y - (H / camZoom) / 2;
   mouse = { x: W / 2, y: H / 2 };
   clampCam();
 }
 
 // ---------------- 相机 ----------------
 function clampCam(){
-  camX = Math.max(0, Math.min(WORLD_W - W, camX));
-  camY = Math.max(0, Math.min(WORLD_H - H, camY));
-  if (WORLD_W < W) camX = (WORLD_W - W) / 2;
-  if (WORLD_H < H) camY = (WORLD_H - H) / 2;
+  const vw = W / camZoom, vh = H / camZoom;
+  camX = Math.max(0, Math.min(WORLD_W - vw, camX));
+  camY = Math.max(0, Math.min(WORLD_H - vh, camY));
+  if (WORLD_W < vw) camX = (WORLD_W - vw) / 2;
+  if (WORLD_H < vh) camY = (WORLD_H - vh) / 2;
 }
 
 function updateCamera(dt){
@@ -2347,11 +2351,16 @@ function drawHUD(){
   drawUpgradePanel();
 }
 
+function panelY0(){
+  // 手机横屏矮，升级面板贴底；桌面留出底部提示的位置
+  return (H < 560) ? H - 68 : H - 128;
+}
+
 function drawUpgradePanel(){
   const up = upgrades[PLAYER];
   const pts = upgradePoints[PLAYER];
   const x0 = 16;
-  const y0 = H - 128;
+  const y0 = panelY0();
 
   // 右下角版本号，随时能确认更新到没
   ctx.textAlign = 'right';
@@ -2452,35 +2461,28 @@ function isVisible(u){
 }
 
 // 战争迷雾：自己兵有小人视野，基地塔有一大圈视野
-let fogTick = 0;
 function drawFog(){
-  // 迷雾每 3 帧重画一次，画面照样贴上去
-  fogTick++;
-  const redraw = (fogTick % 3 === 0);
-  if (redraw){
-    fogCtx.setTransform(DPR * FOG_SCALE, 0, 0, DPR * FOG_SCALE, 0, 0);
-    fogCtx.clearRect(0, 0, W, H);
-    fogCtx.fillStyle = 'rgba(4,6,10,0.82)';
-    fogCtx.fillRect(0, 0, W, H);
-    fogCtx.globalCompositeOperation = 'destination-out';
+  fogCtx.setTransform(DPR * FOG_SCALE, 0, 0, DPR * FOG_SCALE, 0, 0);
+  fogCtx.clearRect(0, 0, W, H);
+  fogCtx.fillStyle = 'rgba(4,6,10,0.82)';
+  fogCtx.fillRect(0, 0, W, H);
+  fogCtx.globalCompositeOperation = 'destination-out';
 
-    for (const u of units){
-      if (u.team !== PLAYER || u.dead) continue;
-      const sx = u.x - camX, sy = u.y - camY;
-      const r = u.isTower ? 520 : 175;
-      if (sx < -r || sy < -r || sx > W + r || sy > H + r) continue;
-      const g = fogCtx.createRadialGradient(sx, sy, r * 0.6, sx, sy, r);
-      g.addColorStop(0, 'rgba(0,0,0,1)');
-      g.addColorStop(1, 'rgba(0,0,0,0)');
-      fogCtx.fillStyle = g;
-      fogCtx.beginPath();
-      fogCtx.arc(sx, sy, r, 0, Math.PI * 2);
-      fogCtx.fill();
-    }
-
-    fogCtx.globalCompositeOperation = 'source-over';
+  for (const u of units){
+    if (u.team !== PLAYER || u.dead) continue;
+    const sx = (u.x - camX) * camZoom, sy = (u.y - camY) * camZoom;
+    const r = u.isTower ? 520 : 175;
+    if (sx < -r || sy < -r || sx > W + r || sy > H + r) continue;
+    const g = fogCtx.createRadialGradient(sx, sy, r * 0.6, sx, sy, r);
+    g.addColorStop(0, 'rgba(0,0,0,1)');
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    fogCtx.fillStyle = g;
+    fogCtx.beginPath();
+    fogCtx.arc(sx, sy, r, 0, Math.PI * 2);
+    fogCtx.fill();
   }
 
+  fogCtx.globalCompositeOperation = 'source-over';
   ctx.drawImage(fogCvs, 0, 0, W, H);
 }
 
@@ -2727,6 +2729,7 @@ function draw(){
 
   // 地形：始终可见，只是暗一点
   ctx.save();
+  ctx.scale(camZoom, camZoom);
   ctx.translate(-camX, -camY);
   drawGrid();
   drawWalls();
@@ -2739,6 +2742,7 @@ function draw(){
 
   // 单位画在雾上面：敌人在没视野的地方直接不画
   ctx.save();
+  ctx.scale(camZoom, camZoom);
   ctx.translate(-camX, -camY);
   for (const u of units){
     if (u.dead) continue;
@@ -2749,7 +2753,6 @@ function draw(){
   drawDrag();
   ctx.restore();
 
-  drawFog();
   drawMinimap();
   drawHUD();
   drawBroadcasts();
@@ -2950,8 +2953,8 @@ const GYRO = {
   has: false,
   beta: 0, gamma: 0,
   baseBeta: 0, baseGamma: 0,
-  deadZone: 3.5,
-  maxTilt: 12,
+  deadZone: 2.5,
+  maxTilt: 10,
   speed: 760,
 };
 
@@ -2965,7 +2968,8 @@ function gyroAxis(val, base){
   const a = Math.abs(d);
   if (a < GYRO.deadZone) return 0;
   const t = Math.min(1, (a - GYRO.deadZone) / (GYRO.maxTilt - GYRO.deadZone));
-  return Math.sign(d) * t * t;
+  // 三次曲线：刚出死区时爬得极慢，方便微调，大角度才快
+  return Math.sign(d) * t * t * t;
 }
 
 window.addEventListener('deviceorientation', e => {
@@ -3027,7 +3031,7 @@ function touchTap(sp){
   }
 
   // 升级面板
-  const panelY = H - 128;
+  const panelY = panelY0();
   if (sp.y >= panelY && sp.y <= panelY + 46 && sp.x >= 16){
     const idx = Math.floor((sp.x - 16) / 88);
     const inBtn = (sp.x - 16) - idx * 88 <= 82;
@@ -3117,7 +3121,7 @@ cvs.addEventListener('touchstart', e => {
   tStartSP = sp;
 
   if (gameState === 'playing' && winner === null){
-    const panelY = H - 128;
+    const panelY = panelY0();
     const onUI = (sp.y >= panelY && sp.y <= panelY + 52 && sp.x >= 16);
     const r = mmRect();
     const onMM = (sp.x >= r.x && sp.x <= r.x + r.w && sp.y >= r.y && sp.y <= r.y + r.h);
@@ -3215,13 +3219,13 @@ cvs.addEventListener('touchcancel', e => {
 });
 
 function toWorld(p){
-  return { x: p.x + camX, y: p.y + camY };
+  return { x: p.x / camZoom + camX, y: p.y / camZoom + camY };
 }
 
 function minimapJump(sx, sy){
   const r = mmRect();
-  camX = (sx - r.x) / r.w * WORLD_W - W / 2;
-  camY = (sy - r.y) / r.h * WORLD_H - H / 2;
+  camX = (sx - r.x) / r.w * WORLD_W - (W / camZoom) / 2;
+  camY = (sy - r.y) / r.h * WORLD_H - (H / camZoom) / 2;
   clampCam();
   // 点小地图顺手把重力基准复一下位，省得姿势歪了还得重新开局
   calibGyro();
@@ -3259,7 +3263,7 @@ cvs.addEventListener('mousedown', e => {
   }
 
   // 底部升级面板：点按钮也能用
-  const panelY = H - 128;
+  const panelY = panelY0();
   if (sp.y >= panelY && sp.y <= panelY + 46 && sp.x >= 16){
     const idx = Math.floor((sp.x - 16) / 88);
     const inBtn = (sp.x - 16) - idx * 88 <= 82;
