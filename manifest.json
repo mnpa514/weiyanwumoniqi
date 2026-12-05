@@ -1,0 +1,14 @@
+{
+  "name": "魏彦吾模拟器",
+  "short_name": "魏彦吾",
+  "description": "龙门近卫局防御作战指挥系统",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#05090f",
+  "theme_color": "#05090f",
+  "icons": [
+    { "src": "assets/logo.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
+  ]
+}

@@ -1,0 +1,3110 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#05090f">
+<link rel="manifest" href="manifest.json">
+<title>魏彦吾模拟器</title>
+<style>
+  html,body{margin:0;padding:0;height:100%;overflow:hidden;background:#0d1117}
+  canvas{display:block;position:fixed;inset:0;cursor:default}
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<script>
+'use strict';
+
+const cvs = document.getElementById('game');
+const ctx = cvs.getContext('2d');
+const fogCvs = document.createElement('canvas');
+const fogCtx = fogCvs.getContext('2d');
+
+// ---------------- 贴图 ----------------
+const IMG = {};
+function loadImg(key, src){
+  const img = new Image();
+  img.src = src;
+  IMG[key] = img;
+}
+loadImg('soldierP', 'assets/soldier_player.png');
+loadImg('soldierE', 'assets/soldier_enemy.png');
+loadImg('tower', 'assets/tower.png');
+loadImg('turret', 'assets/tower_turret.png');
+loadImg('base', 'assets/base_city.png');
+loadImg('flag', 'assets/flag.png');
+loadImg('ground', 'assets/ground.png');
+loadImg('logo', 'assets/logo.png');
+
+// ---------------- 难度档位 ----------------
+const DIFF_MAX = 16;
+let difficulty = 8;
+let diffRoll = {};
+let diffDragging = false;
+const DIFF_IMGS = {};
+for (let i = 0; i <= DIFF_MAX; i += 2){
+  loadImg('d' + i, 'assets/n' + i + '.jpg');
+  DIFF_IMGS[i] = IMG['d' + i];
+}
+// 塔露拉 → 塔露夯，n4 到 n12 是渐变
+const DIFF_NAMES = [
+  '塔露拉', '塔露拉', '塔露拉', '塔露拉', '塔露拉',
+  '塔露垃', '塔露啦', '塔露勒', '塔露雷', '塔露累',
+  '塔露楞', '塔露愣', '塔露夯', '塔露夯', '塔露夯', '塔露夯', '塔露夯'
+];
+
+// 按档位随机分配升级：0 档啥都没有，16 档五项全满
+function rollDifficulty(level){
+  const total = Math.round(level * UPGRADE_MAX * UPGRADE_KEYS.length / DIFF_MAX);
+  const per = {};
+  for (const k of UPGRADE_KEYS) per[k] = 0;
+  let left = total;
+  let guard = 0;
+  while (left > 0 && guard++ < 2000){
+    const k = UPGRADE_KEYS[Math.floor(Math.random() * UPGRADE_KEYS.length)];
+    if (per[k] < UPGRADE_MAX){ per[k]++; left--; }
+  }
+  return per;
+}
+
+function setDifficulty(v){
+  const nv = Math.max(0, Math.min(DIFF_MAX, Math.round(v)));
+  if (nv === difficulty && diffRoll) return;
+  difficulty = nv;
+  diffRoll = rollDifficulty(nv);
+}
+let groundPattern = null;
+
+// ---------------- 音效：全合成，不需要素材 ----------------
+let AC = null;
+let sfxOn = true;
+let sfxShotCd = 0;
+
+function initAudio(){
+  if (AC) return;
+  try {
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+  } catch (e){ AC = null; }
+  if (AC && AC.state === 'suspended') AC.resume();
+}
+
+function tone(freq, dur, type, vol, slideTo){
+  if (!AC || !sfxOn) return;
+  const t = AC.currentTime;
+  const o = AC.createOscillator();
+  const g = AC.createGain();
+  o.type = type || 'square';
+  o.frequency.setValueAtTime(freq, t);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(Math.max(30, slideTo), t + dur);
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(vol || 0.05, t + 0.006);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g); g.connect(AC.destination);
+  o.start(t); o.stop(t + dur + 0.02);
+}
+
+function arp(freqs, step, dur, type, vol){
+  if (!AC || !sfxOn) return;
+  freqs.forEach((f, i) => {
+    const t = AC.currentTime + i * step;
+    const o = AC.createOscillator();
+    const g = AC.createGain();
+    o.type = type || 'square';
+    o.frequency.setValueAtTime(f, t);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(vol || 0.05, t + 0.008);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g); g.connect(AC.destination);
+    o.start(t); o.stop(t + dur + 0.02);
+  });
+}
+
+function noiseBurst(dur, vol){
+  if (!AC || !sfxOn) return;
+  const t = AC.currentTime;
+  const len = Math.max(1, Math.floor(AC.sampleRate * dur));
+  const buf = AC.createBuffer(1, len, AC.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+  const src = AC.createBufferSource();
+  src.buffer = buf;
+  const g = AC.createGain();
+  g.gain.value = vol || 0.06;
+  src.connect(g); g.connect(AC.destination);
+  src.start(t);
+}
+
+function sfxShot(){
+  if (sfxShotCd > 0) return;
+  sfxShotCd = 0.055;
+  tone(900, 0.028, 'square', 0.018);
+}
+
+function sfxDeath(){
+  tone(360, 0.14, 'sawtooth', 0.04, 70);
+}
+
+function sfxCapture(){
+  arp([660, 880, 1100], 0.06, 0.1, 'square', 0.04);
+}
+
+function sfxLosePoint(){
+  arp([520, 400, 300], 0.07, 0.12, 'sawtooth', 0.04);
+}
+
+function sfxBuild(){
+  tone(130, 0.18, 'sine', 0.09, 55);
+  noiseBurst(0.09, 0.04);
+}
+
+function sfxUpgrade(){
+  tone(620, 0.09, 'triangle', 0.05, 980);
+}
+
+function sfxBaseHit(){
+  tone(90, 0.2, 'sine', 0.08, 50);
+}
+
+function sfxWin(){
+  arp([523, 659, 784, 1047], 0.11, 0.22, 'square', 0.05);
+}
+
+function sfxLose(){
+  arp([400, 330, 262, 196], 0.13, 0.26, 'sawtooth', 0.05);
+}
+
+function sfxClick(){
+  tone(1200, 0.03, 'square', 0.03);
+}
+let W = 0, H = 0;
+let booted = false;
+
+function resize(){
+  const oldW = W, oldH = H;
+  const dpr = window.devicePixelRatio || 1;
+  W = window.innerWidth;
+  H = window.innerHeight;
+  cvs.width = Math.round(W * dpr);
+  cvs.height = Math.round(H * dpr);
+  cvs.style.width = W + 'px';
+  cvs.style.height = H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  fogCvs.width = cvs.width;
+  fogCvs.height = cvs.height;
+  fogCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  if (!booted){
+    if (W >= 200 && H >= 200){
+      booted = true;
+      restart();
+    }
+    return;
+  }
+
+  if (oldW > 0 && oldH > 0 && (oldW !== W || oldH !== H) && units.length){
+    // 世界尺寸固定，窗口变了只夹相机，不动单位
+    clampCam();
+  }
+}
+window.addEventListener('resize', resize);
+
+// ---------------- 世界 ----------------
+const WORLD_W = 2400, WORLD_H = 1600;
+const PLAYER = 0, ENEMY = 1;
+const BASE_PLAYER = { x: WORLD_W * 0.11, y: WORLD_H * 0.5 };
+const BASE_ENEMY = { x: WORLD_W * 0.89, y: WORLD_H * 0.5 };
+let animTime = 0;             // 全局动画时钟
+let gameState = 'title';      // title | playing
+let broadcasts = [];          // 右上角军情播报
+let intelTimer = 0;           // 局势检查间隔
+let lastIntel = '';           // 上一次播报的类型
+let lastIntelAt = -99;        // 上一次播报的时间
+const TITLE = { name: '魏彦吾模拟器' };
+const FLAG_SPAWN_TIME = 15;   // 旗帜每 15 秒产一个单位
+const CAPTURE_SPEED = 30;     // 每秒占领进度
+const FLAG_COUNT = 10;        // 旗帜数量
+const BASE_SPAWN_TIME = 15;   // 基地自己也会产兵
+const BASE_AURA_R = 150;      // 基地光环半径
+const BASE_RANGE_MULT = 1.35; // 光环内射程
+const BASE_DMG_MULT = 0.55;   // 光环内受到的伤害
+
+// 升级系统
+const UPGRADE_MAX = 12;
+const UPGRADE_COST = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+const UPGRADE_KEYS = ['atk', 'gun', 'spawn', 'aura', 'spd'];
+const UPGRADE_NAMES = ['炮塔攻速', '炮塔数量', '产兵速度', '基地光环', '基地动力'];
+const POINT_INTERVAL = 12;    // 每 12 秒，每面己方旗给 1 点升级点
+const TOWER_COST = 10;        // 十个兵合成一座野外塔
+
+// 电脑 AI 的可调参数（模拟器直接改这里）
+let aiParams = {
+  pushAt: 12,          // 攒到几个兵推家
+  rallyBelow: 6,       // 低于几个兵退回家里集结
+  stealBonus: 3000,    // 空旗的评分加成
+  retakeBonus: 600,    // 抢回玩家占的旗的加成
+  engageRange: 300,    // 多近才主动开打
+  towerAt: 25,         // 兵多到这个数才值得花 10 个兵去造塔
+  pushCooldown: 20,    // 推家失败后的冷却
+  crushAt: 10,         // 多少兵才敢出门清门口的威胁
+  focusRange: 800,     // 集火目标的有效距离
+  overwhelmAt: 14,     // 兵多到这个数就别管旗了，直接推家
+};
+
+// 寻路网格
+const CELL = 40;
+const GRID_W = Math.ceil(WORLD_W / CELL);
+const GRID_H = Math.ceil(WORLD_H / CELL);
+let grid = null;
+
+function freshUpgrades(){
+  return { 0: { atk: 0, gun: 0, spawn: 0, aura: 0, spd: 0 },
+           1: { atk: 0, gun: 0, spawn: 0, aura: 0, spd: 0 } };
+}
+
+let units = [];
+let effects = [];
+let flags = [];
+let walls = [];
+let baseTimer = { 0: 0, 1: 0 };
+let upgrades = freshUpgrades();
+let upgradePoints = { 0: 5, 1: 5 };
+let pointTimer = 0;
+let aiUpgradeTimer = 0;
+let camX = 0, camY = 0;
+let drag = null;
+let attackPending = false;
+let mouse = { x: 0, y: 0 };
+let mouseX = 0, mouseY = 0;
+let enemyTimer = 0;
+let enemyPush = false;
+let enemyPushStart = 0;
+let enemyPushPhase = 'idle'; // idle | gather | march
+let enemyGatherTimer = 0;
+let enemyPushCooldown = 0;
+let enemyExpandTimer = 0;   // 推家失败后的扩张期，这段时间优先抢旗
+let enemyRoleTimer = 0;     // 每隔几秒给每个兵重新分工
+let enemyReevalTimer = 0;   // 推家途中重新评估敌情
+let prepPushTimer = 0;      // 回家凑兵已经凑了多久
+let enemyRally = false;
+let enemyTowerCooldown = 0;
+let autoPlay = false;
+let autoTimer = 0;
+let replay = null;
+let stats = { pLost: 0, eLost: 0, pCap: 0, eCap: 0 };
+let replayTimer = 0;
+
+// 战报：记下这局发生过什么，结束后导出成 json
+function replayEvent(type, data){
+  if (!replay) return;
+  replay.events.push(Object.assign({ t: +gameTime.toFixed(1), type }, data || {}));
+}
+
+function exportReplay(){
+  if (!replay) return;
+  const pf = flags.filter(f => f.owner === PLAYER).length;
+  const ef = flags.filter(f => f.owner === ENEMY).length;
+  const pt = units.find(u => u.isBaseTower && u.team === PLAYER);
+  const et = units.find(u => u.isBaseTower && u.team === ENEMY);
+
+  replay.result = winner === PLAYER ? 'PLAYER' : (winner === ENEMY ? 'ENEMY' : 'DRAW');
+  replay.duration = +gameTime.toFixed(1);
+  replay.finalFlags = { player: pf, enemy: ef };
+  replay.finalUnits = {
+    player: units.filter(u => u.team === PLAYER && !u.isTower).length,
+    enemy: units.filter(u => u.team === ENEMY && !u.isTower).length
+  };
+  replay.finalTowerHp = { player: pt ? Math.round(pt.hp) : 0, enemy: et ? Math.round(et.hp) : 0 };
+  replay.upgrades = JSON.parse(JSON.stringify(upgrades));
+  replay.upgradePoints = JSON.parse(JSON.stringify(upgradePoints));
+
+  const blob = new Blob([JSON.stringify(replay, null, 1)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'rts_replay_' + Date.now() + '.json';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+// 兜底：把战报直接铺在屏幕上，复制粘贴给外边
+function showReplayText(){
+  if (!replay) return;
+  if (document.getElementById('replayBox')) return;
+  const wrap = document.createElement('div');
+  wrap.id = 'replayBox';
+  wrap.style.cssText = 'position:fixed;inset:0;z-index:999;background:rgba(0,0,0,.95);padding:20px;box-sizing:border-box;display:flex;flex-direction:column;gap:10px';
+  const tip = document.createElement('div');
+  tip.textContent = '全选下面的文本（Ctrl+A）、复制（Ctrl+C），发给我。看完按 Esc 关掉。';
+  tip.style.cssText = 'color:#ffd166;font:15px system-ui,"Microsoft YaHei",sans-serif';
+  const ta = document.createElement('textarea');
+  ta.value = JSON.stringify(replay);
+  ta.readOnly = true; // 防止一按键就把内容替换掉
+  ta.style.cssText = 'flex:1;width:100%;font:11px monospace;padding:10px;background:#111;color:#ddd;border:1px solid #333;resize:none';
+  wrap.appendChild(tip);
+  wrap.appendChild(ta);
+  document.body.appendChild(wrap);
+  ta.focus();
+  ta.select();
+  const esc = (e) => {
+    if (e.key === 'Escape'){ wrap.remove(); window.removeEventListener('keydown', esc); }
+  };
+  window.addEventListener('keydown', esc);
+}
+let gameTime = 0;
+let winner = null;
+
+// 塔当前的实际数值
+function towerCd(u){ return 1.1 * Math.pow(0.9, u.atkLevel || 0); }
+function towerGuns(u){ return 1 + Math.floor((u.gunLevel || 0) / 2); }
+
+// 基地光环随升级变强
+function auraRangeMult(team){ return BASE_RANGE_MULT + 0.06 * upgrades[team].aura; }
+function auraDmgMult(team){ return Math.max(0.2, BASE_DMG_MULT - 0.03 * upgrades[team].aura); }
+function baseSpawnInterval(team){ return BASE_SPAWN_TIME * Math.pow(0.93, upgrades[team].spawn); }
+
+function applyTowerUpgrades(){
+  for (const u of units){
+    if (!u.isTower) continue;
+    const up = upgrades[u.team];
+    const k = u.isBaseTower ? 1 : 0.5; // 野外塔不吃满升级，靠数量堆
+    u.dmg = u.baseDmg || 24;           // 伤害没有升级项了
+    u.cdBase = (u.isBaseTower ? 1.1 : 1.5) * Math.pow(0.87, up.atk * k);
+    u.gunLevel = u.isBaseTower ? up.gun : 0; // 野外塔不加炮口
+    if (u.isBaseTower) u.speed = up.spd;     // 0 级动不了，满级 12
+    u.atkLevel = up.atk;
+  }
+}
+
+function spawn(x, y, team){
+  units.push({
+    x, y,
+    r: 11,
+    team,
+    hp: 100,
+    maxHp: 100,
+    speed: team === PLAYER ? 90 : 75,
+    range: team === PLAYER ? 150 : 135,
+    dmg: team === PLAYER ? 10 : 9,
+    cd: 0,
+    dead: false,
+    selected: false,
+    target: null,
+    moveTo: null,
+    mode: 'idle', // idle | move | attackMove | attack
+    lastCombat: 0,
+    retreating: false,
+    retreatOverride: false,
+    seed: Math.random() * Math.PI * 2,
+    flagPref: Math.floor(Math.random() * FLAG_COUNT),
+    facing: team === ENEMY ? Math.PI : 0, // 朝向（弧度）
+    aim: 0                                 // 炮塔指向
+  });
+}
+
+function spawnAtBase(team){
+  const base = team === PLAYER ? BASE_PLAYER : BASE_ENEMY;
+  const a = Math.random() * Math.PI * 2;
+  const rad = 90 + Math.random() * 60;
+  spawn(base.x + Math.cos(a) * rad, base.y + Math.sin(a) * rad, team);
+}
+
+// 防御塔：基地塔很硬、分胜负；野外塔是手长血厚、伤害低的碍事单位
+function spawnTower(team, x, y, isBase){
+  const base = isBase
+    ? (team === PLAYER ? BASE_PLAYER : BASE_ENEMY)
+    : { x, y };
+  const hp = isBase ? 2000 : 2200;
+  const dmg = isBase ? 24 : 7;
+  units.push({
+    x: base.x,
+    y: base.y,
+    r: isBase ? 26 : 24,
+    team,
+    hp,
+    maxHp: hp,
+    speed: 0,   // 基地车初始动不了，得升"基地动力"
+    range: isBase ? 300 : 360,
+    dmg,
+    baseDmg: dmg,
+    cdBase: isBase ? 1.1 : 1.5,
+    cd: 0,
+    dead: false,
+    selected: false,
+    target: null,
+    moveTo: null,
+    mode: 'tower',
+    lastCombat: 0,
+    retreating: false,
+    retreatOverride: false,
+    seed: 0,
+    flagPref: 0,
+    isTower: true,
+    isBaseTower: !!isBase,
+    atkLevel: 0,
+    gunLevel: 0,
+    dmgLevel: 0,
+    facing: team === ENEMY ? Math.PI : 0,
+    aim: team === ENEMY ? Math.PI : 0
+  });
+  applyTowerUpgrades();
+  replayEvent('tower_build', { team, isBase: !!isBase, x: Math.round(base.x), y: Math.round(base.y) });
+  if (!isBase && gameState === 'playing' && !autoPlay){
+    broadcast(team === PLAYER ? '【军情】野外防御塔部署完成' : '【军情】敌方在附近部署了防御塔', team === PLAYER ? 'good' : 'warn');
+    if (team === PLAYER) sfxBuild();
+  }
+}
+
+function makeFlag(x, y){
+  return { x, y, r: 110, owner: null, capture: 0, capturer: null, spawnTimer: FLAG_SPAWN_TIME };
+}
+
+// 随机地形：中间撒一堆墙，别压基地、别叠在一起
+function genWalls(){
+  walls = [];
+  const tries = 10 + Math.floor(Math.random() * 5);
+  for (let i = 0; i < tries; i++){
+    const horiz = Math.random() < 0.5;
+    const len = 120 + Math.random() * 240;
+    const th = 26 + Math.random() * 20;
+    const cx = WORLD_W * (0.24 + Math.random() * 0.52);
+    const cy = WORLD_H * (0.10 + Math.random() * 0.80);
+    const w = horiz ? len : th;
+    const h = horiz ? th : len;
+
+    let ok = true;
+    for (const b of [BASE_PLAYER, BASE_ENEMY]){
+      if (Math.hypot(cx - b.x, cy - b.y) < 340) ok = false;
+    }
+    for (const o of walls){
+      const ox = o.x + o.w / 2, oy = o.y + o.h / 2;
+      if (Math.abs(cx - ox) < (w + o.w) / 2 + 44 &&
+          Math.abs(cy - oy) < (h + o.h) / 2 + 44) ok = false;
+    }
+    if (ok) walls.push({ x: cx - w / 2, y: cy - h / 2, w, h });
+  }
+}
+
+// ---------------- 寻路 ----------------
+function buildGrid(){
+  grid = new Uint8Array(GRID_W * GRID_H);
+  for (const w of walls){
+    const x0 = Math.max(0, Math.floor(w.x / CELL) - 1);
+    const x1 = Math.min(GRID_W - 1, Math.ceil((w.x + w.w) / CELL));
+    const y0 = Math.max(0, Math.floor(w.y / CELL) - 1);
+    const y1 = Math.min(GRID_H - 1, Math.ceil((w.y + w.h) / CELL));
+    for (let y = y0; y <= y1; y++){
+      for (let x = x0; x <= x1; x++) grid[y * GRID_W + x] = 1;
+    }
+  }
+}
+
+function cellBlocked(x, y){
+  if (x < 0 || y < 0 || x >= GRID_W || y >= GRID_H) return true;
+  return grid[y * GRID_W + x] === 1;
+}
+
+// 直线是否穿墙：不穿就不用跑 A*
+function lineBlocked(x0, y0, x1, y1){
+  const d = Math.hypot(x1 - x0, y1 - y0);
+  const steps = Math.max(1, Math.ceil(d / 14));
+  for (let i = 1; i <= steps; i++){
+    const t = i / steps;
+    const x = x0 + (x1 - x0) * t;
+    const y = y0 + (y1 - y0) * t;
+    for (const w of walls){
+      if (x > w.x - 6 && x < w.x + w.w + 6 && y > w.y - 6 && y < w.y + w.h + 6) return true;
+    }
+  }
+  return false;
+}
+
+function findPath(sx, sy, tx, ty){
+  if (!grid) return null;
+  const W = GRID_W, H = GRID_H;
+  const s0x = Math.max(0, Math.min(W - 1, Math.floor(sx / CELL)));
+  const s0y = Math.max(0, Math.min(H - 1, Math.floor(sy / CELL)));
+  let t0x = Math.max(0, Math.min(W - 1, Math.floor(tx / CELL)));
+  let t0y = Math.max(0, Math.min(H - 1, Math.floor(ty / CELL)));
+
+  // 目标在墙里：找附近能站的地方
+  if (cellBlocked(t0x, t0y)){
+    let fx = -1, fy = -1, bd = Infinity;
+    for (let dy = -3; dy <= 3; dy++){
+      for (let dx = -3; dx <= 3; dx++){
+        const nx = t0x + dx, ny = t0y + dy;
+        if (cellBlocked(nx, ny)) continue;
+        const d = dx * dx + dy * dy;
+        if (d < bd){ bd = d; fx = nx; fy = ny; }
+      }
+    }
+    if (fx < 0) return null;
+    t0x = fx; t0y = fy;
+  }
+
+  const startI = s0y * W + s0x;
+  const goalI = t0y * W + t0x;
+  if (startI === goalI) return [{ x: tx, y: ty }];
+
+  const gScore = new Float32Array(W * H).fill(Infinity);
+  const came = new Int32Array(W * H).fill(-1);
+  const closed = new Uint8Array(W * H);
+  const open = [{ x: s0x, y: s0y, f: 0 }];
+  gScore[startI] = 0;
+  let found = false;
+
+  while (open.length){
+    let bi = 0;
+    for (let i = 1; i < open.length; i++) if (open[i].f < open[bi].f) bi = i;
+    const cur = open.splice(bi, 1)[0];
+    const ci = cur.y * W + cur.x;
+    if (ci === goalI){ found = true; break; }
+    if (closed[ci]) continue;
+    closed[ci] = 1;
+
+    for (let dy = -1; dy <= 1; dy++){
+      for (let dx = -1; dx <= 1; dx++){
+        if (!dx && !dy) continue;
+        const nx = cur.x + dx, ny = cur.y + dy;
+        if (cellBlocked(nx, ny)) continue;
+        // 斜走不能切墙角
+        if (dx && dy && (cellBlocked(cur.x + dx, cur.y) || cellBlocked(cur.x, cur.y + dy))) continue;
+        const ni = ny * W + nx;
+        if (closed[ni]) continue;
+        const ng = gScore[ci] + (dx && dy ? 1.414 : 1);
+        if (ng < gScore[ni]){
+          gScore[ni] = ng;
+          came[ni] = ci;
+          const h = Math.hypot(nx - t0x, ny - t0y);
+          open.push({ x: nx, y: ny, f: ng + h });
+        }
+      }
+    }
+  }
+
+  if (!found) return null;
+
+  const path = [];
+  let ci = goalI;
+  while (ci !== startI && ci !== -1){
+    path.push({ x: ((ci % W) + 0.5) * CELL, y: (Math.floor(ci / W) + 0.5) * CELL });
+    ci = came[ci];
+  }
+  path.reverse();
+  if (path.length) path[path.length - 1] = { x: tx, y: ty };
+  return path;
+}
+
+// 给单位下移动目标，顺带把路线算好
+function setMoveTarget(u, x, y, mode){
+  u.mode = mode;
+  u.moveTo = { x, y };
+  const same = u.pathTarget && Math.abs(u.pathTarget.x - x) < 1 && Math.abs(u.pathTarget.y - y) < 1;
+  if (same && u.path && u.path.length) return;
+
+  u.pathTarget = { x, y };
+  if (lineBlocked(u.x, u.y, x, y)){
+    const p = findPath(u.x, u.y, x, y);
+    u.path = p && p.length ? p : [{ x, y }];
+  } else {
+    u.path = [{ x, y }];
+  }
+  u.pathIdx = 0;
+}
+
+// 随机撒旗：离基地远、离墙远、彼此别叠
+function genFlags(){  flags = [];
+  let guard = 0;
+  while (flags.length < FLAG_COUNT && guard < 6000){
+    guard++;
+    const x = WORLD_W * (0.26 + Math.random() * 0.48);
+    const y = WORLD_H * (0.10 + Math.random() * 0.80);
+
+    let ok = Math.hypot(x - BASE_PLAYER.x, y - BASE_PLAYER.y) > 400 &&
+             Math.hypot(x - BASE_ENEMY.x, y - BASE_ENEMY.y) > 400;
+    for (const f of flags){
+      if (Math.hypot(x - f.x, y - f.y) < 210) ok = false;
+    }
+    for (const w of walls){
+      if (x > w.x - 80 && x < w.x + w.w + 80 &&
+          y > w.y - 80 && y < w.y + w.h + 80) ok = false;
+    }
+    if (ok) flags.push(makeFlag(x, y));
+  }
+  // 实在撒不开就硬塞，宁可叠也不能少
+  while (flags.length < FLAG_COUNT){
+    flags.push(makeFlag(
+      WORLD_W * (0.26 + Math.random() * 0.48),
+      WORLD_H * (0.10 + Math.random() * 0.80)
+    ));
+  }
+}
+
+function restart(){
+  units = [];
+  effects = [];
+  drag = null;
+  attackPending = false;
+  stats = { pLost: 0, eLost: 0, pCap: 0, eCap: 0 };
+  enemyTimer = 0;
+  enemyPush = false;
+  enemyPushStart = 0;
+  enemyPushCooldown = 0;
+  enemyRally = false;
+  enemyTowerCooldown = 0;
+  gameTime = 0;
+  camX = 0; camY = 0;
+  baseTimer = { 0: BASE_SPAWN_TIME, 1: BASE_SPAWN_TIME };
+
+  genWalls();
+  buildGrid();
+  genFlags();
+
+  // 基地位置重置（塔可能上一局挪过窝）
+  BASE_PLAYER.x = WORLD_W * 0.11;
+  BASE_PLAYER.y = WORLD_H * 0.5;
+  BASE_ENEMY.x = WORLD_W * 0.89;
+  BASE_ENEMY.y = WORLD_H * 0.5;
+
+  for (let i = 0; i < 6; i++){
+    const a = (i / 6) * Math.PI * 2;
+    spawn(BASE_PLAYER.x + Math.cos(a) * 100, BASE_PLAYER.y + Math.sin(a) * 100, PLAYER);
+    spawn(BASE_ENEMY.x + Math.cos(a) * 100, BASE_ENEMY.y + Math.sin(a) * 100, ENEMY);
+  }
+  spawnTower(PLAYER, 0, 0, true);
+  spawnTower(ENEMY, 0, 0, true);
+  upgrades = freshUpgrades();
+  upgradePoints = { 0: 5, 1: 5 };
+  pointTimer = 0;
+  aiUpgradeTimer = 0;
+  winner = null;
+  replay = { startedAt: Date.now(), snapshots: [], events: [], params: JSON.parse(JSON.stringify(aiParams)) };
+  replayTimer = 0;
+  camX = BASE_PLAYER.x - W / 2;
+  camY = BASE_PLAYER.y - H / 2;
+  mouse = { x: W / 2, y: H / 2 };
+  clampCam();
+}
+
+// ---------------- 相机 ----------------
+function clampCam(){
+  camX = Math.max(0, Math.min(WORLD_W - W, camX));
+  camY = Math.max(0, Math.min(WORLD_H - H, camY));
+  if (WORLD_W < W) camX = (WORLD_W - W) / 2;
+  if (WORLD_H < H) camY = (WORLD_H - H) / 2;
+}
+
+function updateCamera(dt){
+  // 鼠标压在小地图上时别滚屏
+  const r = mmRect();
+  if (mouse.x >= r.x && mouse.x <= r.x + r.w && mouse.y >= r.y && mouse.y <= r.y + r.h) return;
+
+  const edge = 70, maxSpeed = 1100;
+  let mx = 0, my = 0;
+  if (mouse.x < edge) mx = -(1 - mouse.x / edge);
+  else if (mouse.x > W - edge) mx = (1 - (W - mouse.x) / edge);
+  if (mouse.y < edge) my = -(1 - mouse.y / edge);
+  else if (mouse.y > H - edge) my = (1 - (H - mouse.y) / edge);
+  if (mx === 0 && my === 0) return;
+  camX += mx * maxSpeed * dt;
+  camY += my * maxSpeed * dt;
+  clampCam();
+}
+
+// ---------------- 工具 ----------------
+function findNearest(u, team){
+  let best = null, bd = Infinity;
+  for (const v of units){
+    if (v.dead || v.team !== team) continue;
+    const d = (v.x - u.x) ** 2 + (v.y - u.y) ** 2;
+    if (d < bd){ bd = d; best = v; }
+  }
+  return best;
+}
+
+function findNearestInRange(u, team, range){
+  let best = null, bd = range * range;
+  for (const v of units){
+    if (v.dead || v.team !== team) continue;
+    const d = (v.x - u.x) ** 2 + (v.y - u.y) ** 2;
+    if (d < bd){ bd = d; best = v; }
+  }
+  return best;
+}
+
+// 塔要一次打多个目标
+function findTargets(u, team, range, n){
+  const list = [];
+  for (const v of units){
+    if (v.dead || v.team !== team) continue;
+    const d = Math.hypot(v.x - u.x, v.y - u.y);
+    if (d <= range) list.push({ v, d });
+  }
+  list.sort((a, b) => a.d - b.d);
+  return list.slice(0, n).map(o => o.v);
+}
+
+// 某个点附近有多少个活兵（塔不算）
+function nearCount(team, x, y, r){
+  let n = 0;
+  for (const u of units){
+    if (u.team === team && !u.dead && !u.isTower && Math.hypot(u.x - x, u.y - y) < r) n++;
+  }
+  return n;
+}
+
+function stepToward(u, tx, ty, dt){
+  const dx = tx - u.x, dy = ty - u.y;
+  const d = Math.hypot(dx, dy) || 1;
+  u.x += dx / d * u.speed * dt;
+  u.y += dy / d * u.speed * dt;
+}
+
+function layout(sel, tx, ty){
+  const n = sel.length;
+  if (n === 1) return [{ x: tx, y: ty }];
+  const cols = Math.ceil(Math.sqrt(n));
+  const rows = Math.ceil(n / cols);
+  const gap = 30;
+  return sel.map((u, i) => {
+    const col = i % cols, row = Math.floor(i / cols);
+    return {
+      x: tx + (col - (cols - 1) / 2) * gap,
+      y: ty + (row - (rows - 1) / 2) * gap
+    };
+  });
+}
+
+function orderMove(sel, tx, ty){
+  const pts = layout(sel, tx, ty);
+  sel.forEach((u, i) => {
+    u.target = null;
+    setMoveTarget(u, pts[i].x, pts[i].y, 'move');
+    // 玩家亲手下命令，就接管：这次别再自动往回撤
+    u.retreating = false;
+    u.retreatOverride = true;
+  });
+}
+
+function orderAttackMove(sel, tx, ty){
+  const pts = layout(sel, tx, ty);
+  sel.forEach((u, i) => {
+    u.target = null;
+    setMoveTarget(u, pts[i].x, pts[i].y, 'attackMove');
+  });
+}
+
+function selectedPlayerUnits(){
+  return units.filter(u => u.selected && !u.dead && u.team === PLAYER && !u.isTower);
+}
+
+// 己方基地光环：在里面射程更远、挨打更疼（其实是更不疼）
+function inOwnBase(u){
+  const base = u.team === PLAYER ? BASE_PLAYER : BASE_ENEMY;
+  return Math.hypot(u.x - base.x, u.y - base.y) < BASE_AURA_R;
+}
+
+function effRange(u){
+  if (u.isTower) return u.range; // 塔自己不吃光环加成
+  return inOwnBase(u) ? u.range * auraRangeMult(u.team) : u.range;
+}
+
+function fire(a, b){
+  let dmg = a.dmg;
+  if (!b.isTower && inOwnBase(b)) dmg *= auraDmgMult(b.team);
+  b.hp -= dmg;
+  b.lastCombat = gameTime;
+  a.lastCombat = gameTime;
+
+  // 声音：节流，别每个兵每一下都响
+  if (b.isBaseTower){
+    if (b.team === PLAYER && Math.random() < 0.25) sfxBaseHit();
+  } else {
+    sfxShot();
+  }
+
+  // 移动城市第一次挨打，喊一声
+  if (b.isBaseTower && b.team === PLAYER && gameState === 'playing' && !autoPlay){
+    const pct = b.hp / b.maxHp;
+    if (pct < 0.85 && !b.warned85){ b.warned85 = true; broadcast('【告急】龙门移动城市装甲受损，立即回防！', 'warn'); }
+    if (pct < 0.5 && !b.warned50){ b.warned50 = true; broadcast('【告急】装甲结构受损过半，防线告急！', 'warn'); }
+    if (pct < 0.25 && !b.warned25){ b.warned25 = true; broadcast('【告急】装甲即将失效，最后一搏！', 'warn'); }
+  }
+
+  effects.push({ x1: a.x, y1: a.y, x2: b.x, y2: b.y, life: 0.12, max: 0.12 });
+  if (b.hp <= 0){
+    b.dead = true;
+    b.hp = 0;
+    if (!b.isTower){
+      if (b.team === PLAYER) stats.pLost++;
+      else stats.eLost++;
+      if (Math.random() < 0.35) sfxDeath();
+    }
+    if (gameState === 'playing' && !autoPlay){
+      if (b.isBaseTower){
+        broadcast(b.team === PLAYER ? '【告急】龙门移动城市装甲失效！' : '【战报】切尔诺伯格移动城市已瘫痪', b.team === PLAYER ? 'warn' : 'good');
+      } else if (b.isTower){
+        broadcast(b.team === PLAYER ? '【战报】我方外围防御塔被摧毁，防线出现缺口' : '【战报】击毁敌方防御塔', b.team === PLAYER ? 'warn' : 'good');
+      }
+    }
+  }
+}
+
+// 撤退点：躲在附近血量过半的队友背后（背离敌方那一侧）
+// 附近没有像样的队友就不躲，老老实实待在原地打
+function retreatSpot(u){
+  const foe = u.team === PLAYER ? ENEMY : PLAYER;
+  const NEAR_DIST = 350;
+
+  let ally = null, bd = Infinity;
+  for (const v of units){
+    if (v.dead || v.team !== u.team || v === u) continue;
+    if (v.isTower) continue; // 塔不当盾牌
+    if (v.hp < v.maxHp * 0.5) continue; // 自己也残的不配当盾牌
+    const d = Math.hypot(v.x - u.x, v.y - u.y);
+    if (d < NEAR_DIST && d < bd){ bd = d; ally = v; }
+  }
+  if (!ally) return null;
+
+  let ex = 0, ey = 0, n = 0;
+  for (const v of units){
+    if (v.dead || v.team !== foe) continue;
+    ex += v.x; ey += v.y; n++;
+  }
+  if (!n) return null;
+  ex /= n; ey /= n;
+
+  let dx = ally.x - ex, dy = ally.y - ey;
+  const d = Math.hypot(dx, dy) || 1;
+  const baseX = ally.x + dx / d * 45;
+  const baseY = ally.y + dy / d * 45;
+  return {
+    x: baseX + Math.cos(u.seed) * 26,
+    y: baseY + Math.sin(u.seed) * 26
+  };
+}
+
+// ---------------- 更新 ----------------
+function updateUnit(u, dt){
+  if (u.target && u.target.dead) u.target = null;
+
+  const foe = u.team === PLAYER ? ENEMY : PLAYER;
+
+  // 防御塔：射程内点谁打谁（升级后可一次打多个目标）
+  if (u.isTower){
+    // 基地塔可以缓慢挪窝，挪的时候基地光环和产兵点跟着走
+    if (u.isBaseTower && u.moveTo){
+      // 射程里已经够得着敌方塔了，就别再往前挪，先拆
+      const towerInRange = units.some(v =>
+        v.isTower && v.team !== u.team && !v.dead &&
+        Math.hypot(v.x - u.x, v.y - u.y) < u.range - 30);
+      if (towerInRange){
+        u.moveTo = null;
+        u.path = null;
+      } else {
+        const d = Math.hypot(u.moveTo.x - u.x, u.moveTo.y - u.y);
+        if (d < 10){
+          u.moveTo = null;
+          u.path = null;
+        } else {
+          // 走寻路，别直挺挺撞墙
+          u.repathTimer = (u.repathTimer || 0) - dt;
+          if (!u.path || u.pathIdx >= u.path.length || u.repathTimer <= 0){
+            u.repathTimer = 2;
+            const pth = findPath(u.x, u.y, u.moveTo.x, u.moveTo.y);
+            if (pth && pth.length){ u.path = pth; u.pathIdx = 0; }
+            else { u.path = null; }
+          }
+          if (u.path && u.pathIdx < u.path.length){
+            const p = u.path[u.pathIdx];
+            if (Math.hypot(p.x - u.x, p.y - u.y) < 12) u.pathIdx++;
+            else stepToward(u, p.x, p.y, dt);
+          } else {
+            stepToward(u, u.moveTo.x, u.moveTo.y, dt);
+          }
+          if (u.team === PLAYER){ BASE_PLAYER.x = u.x; BASE_PLAYER.y = u.y; }
+          else { BASE_ENEMY.x = u.x; BASE_ENEMY.y = u.y; }
+        }
+      }
+    }
+
+    if (u.cd <= 0){
+      let targets = findTargets(u, foe, u.range, towerGuns(u));
+      // 基地优先拆挡路的塔，拆完才打兵
+      if (u.isBaseTower && targets.length > 1){
+        const foeTowers = targets.filter(t => t.isTower);
+        if (foeTowers.length) targets = foeTowers;
+      }
+      if (targets.length){
+        u.cd = u.cdBase || 1.1;
+        const t0 = targets[0];
+        u.aim = Math.atan2(t0.y - u.y, t0.x - u.x); // 炮塔转过去
+        for (const t of targets) fire(u, t);
+      }
+    }
+    if (u.cd > 0) u.cd -= dt;
+    return;
+  }
+
+  // 残血自动后撤：低于 35% 撤，回血超过 60% 再上
+  // 敌人推家那波是敢死队，不撤退，不然永远拆不掉挡路的塔
+  const battleRush = u.team === ENEMY && enemyPush;
+  if (battleRush) u.retreating = false;
+  if (!battleRush && !u.retreating && !u.retreatOverride && u.hp < u.maxHp * 0.35) u.retreating = true;
+  else if (u.retreating && u.hp > u.maxHp * 0.6) u.retreating = false;
+  if (u.retreatOverride && u.hp > u.maxHp * 0.6) u.retreatOverride = false;
+
+  // 轮流抗塔：拆塔时血少的先退，满血的顶上，别一窝蜂全进塔射程
+  if (u.team === ENEMY && u.target && u.target.isTower && u.hp < u.maxHp * 0.4){
+    u.retreating = true;
+  }
+
+  if (u.retreating){
+    const spot = retreatSpot(u);
+    if (spot){
+      const r = effRange(u);
+      if (!u.target) u.target = findNearestInRange(u, foe, r * 0.85);
+      if (u.target){
+        const d = Math.hypot(u.target.x - u.x, u.target.y - u.y);
+        if (d <= r * 0.92 && u.cd <= 0){
+          u.cd = 0.55;
+          fire(u, u.target);
+        }
+      }
+      const dd = Math.hypot(spot.x - u.x, spot.y - u.y);
+      if (dd > 10) stepToward(u, spot.x, spot.y, dt);
+      if (u.cd > 0) u.cd -= dt;
+      return;
+    }
+  }
+
+  // 脱战 3 秒后慢慢回血
+  if (u.hp < u.maxHp && gameTime - u.lastCombat > 3){
+    u.hp = Math.min(u.maxHp, u.hp + 4 * dt);
+  }
+
+  // 索敌规则：
+  // - 右键移动：专心走路，不找目标（不然半路被勾走，不听指挥）
+  // - 攻击移动：主动找、主动追
+  // - 原地待命：只打射程内的，不追
+  if (!u.target && u.mode !== 'move'){
+    const seekRange = u.mode === 'attackMove' ? effRange(u) + 40 : effRange(u);
+    u.target = findNearestInRange(u, foe, seekRange);
+  }
+
+  if (u.target){
+    const r = effRange(u);
+    const d = Math.hypot(u.target.x - u.x, u.target.y - u.y);
+    const canChase = u.mode === 'attackMove' || u.mode === 'attack';
+    if (d > r * 0.92){
+      if (canChase) stepToward(u, u.target.x, u.target.y, dt);
+      else u.target = null; // 待命的不追，敌人跑出射程就算了
+    } else if (u.cd <= 0){
+      u.cd = 0.55;
+      fire(u, u.target);
+    }
+  } else if (u.moveTo){
+    // 沿寻路算好的路点走，没有路点就走直线
+    if (!u.path || u.pathIdx >= u.path.length){
+      u.moveTo = null;
+      if (u.mode !== 'attackMove') u.mode = 'idle';
+    } else {
+      const p = u.path[u.pathIdx];
+      const d = Math.hypot(p.x - u.x, p.y - u.y);
+      if (d < 12){
+        u.pathIdx++;
+      } else {
+        stepToward(u, p.x, p.y, dt);
+      }
+    }
+  }
+
+  if (u.cd > 0) u.cd -= dt;
+}
+
+function separate(){
+  for (let i = 0; i < units.length; i++){
+    const a = units[i];
+    if (a.dead) continue;
+    for (let j = i + 1; j < units.length; j++){
+      const b = units[j];
+      if (b.dead) continue;
+      let dx = b.x - a.x, dy = b.y - a.y;
+      let d = Math.hypot(dx, dy);
+      const min = a.r + b.r;
+      if (d < min){
+        if (d < 0.001){ dx = Math.random() - 0.5; dy = Math.random() - 0.5; d = Math.hypot(dx, dy) || 1; }
+        const push = (min - d) / 2;
+        dx /= d; dy /= d;
+        // 塔不挪，只推对方
+        if (a.isTower && b.isTower) continue;
+        if (a.isTower){ b.x += dx * push * 2; b.y += dy * push * 2; continue; }
+        if (b.isTower){ a.x -= dx * push * 2; a.y -= dy * push * 2; continue; }
+        a.x -= dx * push; a.y -= dy * push;
+        b.x += dx * push; b.y += dy * push;
+      }
+    }
+  }
+}
+
+function clampAll(){
+  for (const u of units){
+    u.x = Math.max(u.r, Math.min(WORLD_W - u.r, u.x));
+    u.y = Math.max(u.r + 18, Math.min(WORLD_H - u.r, u.y));
+  }
+}
+
+// 圆和矩形撞：把单位推到墙外面
+function resolveWalls(){
+  for (const u of units){
+    for (const w of walls){
+      const cx = Math.max(w.x, Math.min(u.x, w.x + w.w));
+      const cy = Math.max(w.y, Math.min(u.y, w.y + w.h));
+      let dx = u.x - cx, dy = u.y - cy;
+      let d = Math.hypot(dx, dy);
+
+      if (d < u.r){
+        if (d < 0.001){
+          // 圆心在墙里，朝最近的边推出去
+          const left = u.x - w.x, right = w.x + w.w - u.x;
+          const top = u.y - w.y, bottom = w.y + w.h - u.y;
+          const m = Math.min(left, right, top, bottom);
+          if (m === left) u.x = w.x - u.r;
+          else if (m === right) u.x = w.x + w.w + u.r;
+          else if (m === top) u.y = w.y - u.r;
+          else u.y = w.y + w.h + u.r;
+        } else {
+          const push = u.r - d;
+          u.x += dx / d * push;
+          u.y += dy / d * push;
+        }
+      }
+    }
+  }
+}
+
+function updateFlags(dt){
+  for (const f of flags){
+    let p = 0, e = 0;
+    for (const u of units){
+      if (u.dead) continue;
+      const d = Math.hypot(u.x - f.x, u.y - f.y);
+      if (d < f.r){
+        if (u.team === PLAYER) p++;
+        else e++;
+      }
+    }
+
+    let capTeam = null;
+    if (p > 0 && e === 0) capTeam = PLAYER;
+    else if (e > 0 && p === 0) capTeam = ENEMY;
+
+    if (capTeam !== null && capTeam !== f.owner){
+      const count = capTeam === PLAYER ? p : e;
+      f.capture += (CAPTURE_SPEED + 12 * (count - 1)) * dt;
+      f.capturer = capTeam;
+      if (f.capture >= 100){
+        const prev = f.owner;
+        f.owner = capTeam;
+        f.capture = 0;
+        f.capturer = null;
+        f.spawnTimer = FLAG_SPAWN_TIME;
+        replayEvent('flag', { team: capTeam, from: prev, flag: flags.indexOf(f) });
+        if (capTeam === PLAYER) stats.pCap++;
+        else stats.eCap++;
+        if (gameState === 'playing' && !autoPlay){
+          const idx = flags.indexOf(f) + 1;
+          if (capTeam === PLAYER){
+            broadcast('【军情】龙门近卫局已接管第 ' + idx + ' 区', 'good');
+            sfxCapture();
+          } else if (prev === PLAYER){
+            broadcast('【军情】第 ' + idx + ' 区失守，请派人收复', 'warn');
+            sfxLosePoint();
+          } else {
+            broadcast('【军情】敌方占领第 ' + idx + ' 区', 'warn');
+          }
+        }
+      }
+    } else {
+      // 争夺中断时进度慢慢退，不一次清零
+      f.capture = Math.max(0, f.capture - 15 * dt);
+      if (f.capture === 0) f.capturer = null;
+    }
+
+    if (f.owner !== null){
+      f.spawnTimer -= dt;
+      if (f.spawnTimer <= 0){
+        f.spawnTimer = FLAG_SPAWN_TIME;
+        spawnAtBase(f.owner);
+      }
+    } else {
+      f.spawnTimer = FLAG_SPAWN_TIME;
+    }
+  }
+}
+
+// 0 = 没事，1 = 守不住，2 = 塔被打残，全军回防
+function enemyBaseThreatLevel(){
+  const tower = units.find(u => u.isBaseTower && u.team === ENEMY);
+  if (tower && tower.hp < tower.maxHp * 0.8) return 2;
+
+  // 基地周围有多少敌兵、多少守军
+  let nearFoe = 0, nearGuard = 0;
+  for (const v of units){
+    if (v.dead || v.isTower) continue;
+    if (Math.hypot(v.x - BASE_ENEMY.x, v.y - BASE_ENEMY.y) >= 480) continue;
+    if (v.team === PLAYER) nearFoe++;
+    else nearGuard++;
+  }
+  if (nearFoe === 0) return 0;
+
+  // 基地本身算 4 个兵的战力（5 门炮 + 光环）
+  const defense = nearGuard + 4;
+  // 守军加基地能压住就不叫威胁，不往回叫人
+  if (defense >= nearFoe * 1.5) return 0;
+  return 1;
+}
+
+// 家门口最近的威胁（兵或塔），兵够多的时候要全军去清掉
+function findEnemyThreat(){
+  let best = null, bd = Infinity;
+  for (const u of units){
+    if (u.team !== PLAYER || u.dead) continue;
+    const d = Math.hypot(u.x - BASE_ENEMY.x, u.y - BASE_ENEMY.y);
+    if (d < 420 && d < bd){ bd = d; best = u; }
+  }
+  return best;
+}
+
+function enemyAI(dt){
+  enemyTimer -= dt;
+  if (enemyTimer > 0) return;
+  enemyTimer = 0.35;
+
+  const threat = enemyBaseThreatLevel();
+
+  // 攒兵推家：够 12 个兵就组织一波进攻，打光了歇 20 秒
+  let enemyCount = 0;
+  for (const u of units) if (u.team === ENEMY && !u.dead && !u.isTower) enemyCount++;
+
+  // 兵够多就别缩在家里：全军出去把门口的威胁清掉
+  const threatTarget = threat > 0 ? findEnemyThreat() : null;
+  const canCrush = threatTarget && enemyCount >= aiParams.crushAt;
+
+  // 先立塔：兵攒够了就先把旗子用塔钉住，再考虑推家
+  enemyTowerCooldown = Math.max(0, enemyTowerCooldown - 0.35);
+  if (enemyCount >= aiParams.towerAt && enemyTowerCooldown <= 0 && !enemyPush && threat === 0){
+    for (const f of flags){
+      if (f.owner !== ENEMY) continue;
+      const nearTower = units.some(u => u.isTower && !u.isBaseTower && u.team === ENEMY &&
+        Math.hypot(u.x - f.x, u.y - f.y) < 170);
+      if (nearTower) continue;
+
+      const idle = units.filter(u => u.team === ENEMY && !u.isTower && !u.dead);
+      if (idle.length < TOWER_COST) break;
+      idle.sort((a, b) => Math.hypot(a.x - f.x, a.y - f.y) - Math.hypot(b.x - f.x, b.y - f.y));
+      const group = idle.slice(0, TOWER_COST);
+      for (const u of group) u.dead = true;
+      spawnTower(ENEMY, f.x, f.y, false);
+      units = units.filter(u => !u.dead);
+      enemyTowerCooldown = 45;
+      break;
+    }
+    enemyCount = 0;
+    for (const u of units) if (u.team === ENEMY && !u.dead && !u.isTower) enemyCount++;
+  }
+
+  // 打残了就回基地集结，别再一个个去送
+  if (enemyCount >= aiParams.pushAt) enemyRally = false;
+  else if (enemyCount < aiParams.rallyBelow) enemyRally = true;
+
+  // ---- 目标评估：选一面打得下来的旗，算出刚好够的兵力 ----
+  // 先把旗抢明白，实在没得抢才去推家
+  let targetFlag = null, needCount = 0, bestScore = -Infinity;
+  if (!enemyPush){
+    for (const f of flags){
+      if (f.owner === ENEMY) continue;
+      const foeN = nearCount(PLAYER, f.x, f.y, 420);
+      // 旗子附近有玩家的塔，难度另算
+      const hasFoeTower = units.some(v => v.isTower && v.team === PLAYER && !v.dead &&
+        Math.hypot(v.x - f.x, v.y - f.y) < 350);
+      const need = foeN + 2 + (hasFoeTower ? 6 : 0);
+      // 空旗不用打赢谁，站上去就行：兵力再少也派两个人去偷
+      const empty = foeN === 0;
+      const needReal = empty ? 2 : need;
+      if (needReal > enemyCount) continue;    // 有人守又打不过，才放弃
+
+      const distBase = Math.hypot(f.x - BASE_ENEMY.x, f.y - BASE_ENEMY.y);
+      // 没人守的旗优先偷，尤其玩家占着却没留兵的
+      const score = (empty ? aiParams.stealBonus : 0) + (f.owner === PLAYER ? aiParams.retakeBonus : 0)
+        - distBase - foeN * 150 - (hasFoeTower ? 200 : 0);
+      if (score > bestScore){ bestScore = score; targetFlag = f; needCount = needReal; }
+    }
+  }
+
+  enemyPushCooldown = Math.max(0, enemyPushCooldown - 0.35);
+
+  // 推家前先看对面塔有几门炮：炮口越多，需要的兵越多（但封顶，免得永远不敢上）
+  const pTower = units.find(u => u.isBaseTower && u.team === PLAYER);
+  const towerGuns = pTower ? 1 + Math.floor(upgrades[PLAYER].gun / 2) : 1;
+  const pushNeed = Math.min(20, 12 + towerGuns * 4);
+
+  // 还要算上守在家里的兵：光够拆塔不够，得能打得过守军
+  const foeInBase = nearCount(PLAYER, BASE_PLAYER.x, BASE_PLAYER.y, 400);
+  const needTotal = Math.min(22, Math.max(pushNeed, foeInBase + 6 + towerGuns * 2));
+
+  const prepPush = !enemyPush && enemyCount >= needTotal * 0.8; // 快够了就别出去浪，回家凑人
+  // 凑人最多凑 12 秒，凑不够也得出去干活，不能一直蹲家
+  if (prepPush) prepPushTimer += 0.35;
+  else prepPushTimer = 0;
+  const standingBy = prepPush && prepPushTimer < 12;
+
+  // 常驻护卫队：不管什么状态，总有一批兵跟着基地，帮它拆塔、护旗
+  let guardHolders = null;
+  {
+    const foeN2 = units.filter(u => u.team === PLAYER && !u.isTower && !u.dead).length;
+    const guardNeed = Math.max(4, Math.ceil(foeN2 * 0.4) + 2);
+    const sorted = units
+      .filter(u => u.team === ENEMY && !u.isTower && !u.dead)
+      .sort((a, b) =>
+        Math.hypot(a.x - BASE_ENEMY.x, a.y - BASE_ENEMY.y) -
+        Math.hypot(b.x - BASE_ENEMY.x, b.y - BASE_ENEMY.y));
+    guardHolders = new Set(sorted.slice(0, guardNeed));
+  }
+
+  if (!enemyPush){
+    const nothingToTake = targetFlag === null;
+    const myFlags = flags.filter(f => f.owner === ENEMY).length;
+    const foeCount = units.filter(u => u.team === PLAYER && !u.isTower && !u.dead).length;
+    // 对冲评估：对方兵力明显不够，别耗了，直接压上去
+    const decisive = enemyCount >= 8 && enemyCount >= foeCount + 4;
+    // 常规推家：兵够 + 没旗可抢 / 兵力碾压
+    const overwhelming = enemyCount >= 10 && enemyCount >= foeCount + 5;
+    const canPushNow = decisive ||
+      (enemyCount >= needTotal && (nothingToTake || overwhelming));
+
+    if (canPushNow && threat === 0 && enemyPushCooldown <= 0){
+      enemyPush = true;
+      enemyPushStart = enemyCount;
+      enemyPushPhase = 'gather';   // 先在基地集结，别一条长蛇冲过去
+      enemyGatherTimer = 4;
+      replayEvent('push', { on: true, units: enemyCount, towerGuns, foeInBase, decisive });
+      if (gameState === 'playing' && !autoPlay){
+        broadcast('【军情】敌方移动城市开始向我方推进，' + enemyCount + ' 个作战单位！', 'warn');
+      }
+    }
+  } else if (enemyCount < Math.max(4, enemyPushStart * 0.4)){
+    // 损失过半就撤，别一路送到底
+    enemyPush = false;
+    enemyPushPhase = 'idle';
+    enemyPushCooldown = aiParams.pushCooldown;
+    enemyExpandTimer = 30;   // 打输了先去抢旗补经济，别闷头攒兵
+    replayEvent('push', { on: false, units: enemyCount });
+  }
+
+  enemyExpandTimer = Math.max(0, enemyExpandTimer - 0.35);
+
+  // 分兵：60% 主力、30% 分遣队抢旗、10% 守家
+  enemyRoleTimer -= 0.35;
+  if (enemyRoleTimer <= 0){
+    enemyRoleTimer = 2;
+    const list = units.filter(u => u.team === ENEMY && !u.isTower && !u.dead);
+    list.sort((a, b) => a.seed - b.seed);
+    const n = list.length;
+    const pN = Math.floor(n * 0.6);
+    const eN = Math.floor(n * 0.3);
+    list.forEach((u, i) => {
+      u.role = i < pN ? 'push' : (i < pN + eN ? 'expand' : 'defend');
+    });
+  }
+
+  // 集结阶段：全员在基地门口站齐了再出发
+  if (enemyPush && enemyPushPhase === 'gather'){
+    enemyGatherTimer -= 0.35;
+    const group = units.filter(u => u.team === ENEMY && !u.isTower && !u.dead);
+    const ready = group.length > 0 &&
+      group.every(u => Math.hypot(u.x - BASE_ENEMY.x, u.y - BASE_ENEMY.y) < 220);
+    if (ready || enemyGatherTimer <= 0) enemyPushPhase = 'march';
+  }
+
+  // 推家途中重新评估：对面回防了、守军变多，就别硬打，撤回来
+  if (enemyPush && enemyPushPhase === 'march'){
+    enemyReevalTimer -= 0.35;
+    if (enemyReevalTimer <= 0){
+      enemyReevalTimer = 2;
+      const foeNow = nearCount(PLAYER, BASE_PLAYER.x, BASE_PLAYER.y, 500);
+      if (enemyCount < foeNow * 1.2){
+        enemyPush = false;
+        enemyPushPhase = 'idle';
+        enemyPushCooldown = aiParams.pushCooldown;
+        replayEvent('push', { on: false, reason: 'reinforced', units: enemyCount, foeNow });
+      }
+    }
+  }
+
+  // 基地永远有个目标：推家 / 压人 / 抢点 / 守旗，没有"站着不动"这一项
+  const eBase = units.find(u => u.isBaseTower && u.team === ENEMY);
+  if (eBase){
+    const mine = flags.filter(f => f.owner === ENEMY);
+    let dest = null;
+
+    const foeCountNow = units.filter(u => u.team === PLAYER && !u.isTower && !u.dead).length;
+    const hasEdge = enemyCount >= 10 && enemyCount >= foeCountNow + 4;
+
+    if (enemyPush){
+      dest = { x: BASE_PLAYER.x, y: BASE_PLAYER.y };
+    } else if (threat === 0 && hasEdge){
+      // 兵力有优势：基地直接压过去，别在家磨蹭
+      dest = { x: BASE_PLAYER.x, y: BASE_PLAYER.y };
+    } else if (targetFlag){
+      // 有点要抢：基地亲自开过去
+      dest = { x: targetFlag.x, y: targetFlag.y };
+    } else if (mine.length > 0){
+      // 没点可抢：去最靠前的己方旗压阵
+      let front = null, bd = Infinity;
+      for (const f of mine){
+        const d = Math.hypot(f.x - BASE_PLAYER.x, f.y - BASE_PLAYER.y);
+        if (d < bd){ bd = d; front = f; }
+      }
+      if (front) dest = { x: front.x, y: front.y };
+    }
+
+    // 目标变了就重设（别一辈子只认第一个）
+    if (dest){
+      if (!eBase.moveTo || Math.hypot(eBase.moveTo.x - dest.x, eBase.moveTo.y - dest.y) > 300){
+        eBase.moveTo = { x: dest.x, y: dest.y };
+        eBase.path = null;
+      }
+    }
+  }
+
+  // 集火目标：离它基地最近的玩家单位
+  let focus = null, fd = Infinity;
+  for (const v of units){
+    if (v.team === PLAYER && !v.dead && !v.isTower){
+      const d = Math.hypot(v.x - BASE_ENEMY.x, v.y - BASE_ENEMY.y);
+      if (d < fd){ fd = d; focus = v; }
+    }
+  }
+
+  // 派最近的 needCount 个兵去，剩下的守家
+  let assigned = null;
+  if (targetFlag){
+    const idle = units
+      .filter(u => u.team === ENEMY && !u.isTower && !u.dead)
+      .sort((a, b) =>
+        Math.hypot(a.x - targetFlag.x, a.y - targetFlag.y) -
+        Math.hypot(b.x - targetFlag.x, b.y - targetFlag.y));
+    assigned = new Set(idle.slice(0, needCount));
+  }
+
+  // 回防只要"够用"：有光环加成，不需要全员回家
+  let defenders = null;
+  if (threat >= 1){
+    const foeAttackers = nearCount(PLAYER, BASE_ENEMY.x, BASE_ENEMY.y, 600);
+    const needBack = Math.max(3, Math.ceil(foeAttackers / 1.5));
+    const sorted = units
+      .filter(u => u.team === ENEMY && !u.isTower && !u.dead)
+      .sort((a, b) =>
+        Math.hypot(a.x - BASE_ENEMY.x, a.y - BASE_ENEMY.y) -
+        Math.hypot(b.x - BASE_ENEMY.x, b.y - BASE_ENEMY.y));
+    defenders = new Set(sorted.slice(0, needBack));
+  }
+
+  for (const u of units){
+    if (u.team !== ENEMY || u.dead || u.isTower) continue;
+
+    // 老家有动静：只派够用的兵回防（借光环 1.5 倍战力），其余继续干活
+    if (threat >= 1 && defenders && defenders.has(u)){
+      u.target = null;
+      setMoveTarget(u, BASE_ENEMY.x, BASE_ENEMY.y, 'attackMove');
+      continue;
+    }
+
+    // 分遣队：出发后分 30% 去抢旗，主力推家的同时多线施压（集结阶段不算）
+    if (u.role === 'expand' && enemyCount >= 10 && !enemyRally &&
+        !(enemyPush && enemyPushPhase === 'gather')){
+      let bf = null, bd = Infinity;
+      for (const f of flags){
+        if (f.owner === ENEMY) continue;
+        const d = Math.hypot(f.x - u.x, f.y - u.y);
+        if (d < bd){ bd = d; bf = f; }
+      }
+      if (bf){
+        u.target = null;
+        setMoveTarget(u, bf.x, bf.y, 'attackMove');
+        continue;
+      }
+    }
+
+    // 全军推到玩家基地：先在基地集结，站齐了再一起冲，别一条长蛇送人头
+    if (enemyPush){
+      if (enemyPushPhase === 'gather'){
+        u.target = null;
+        setMoveTarget(u, BASE_ENEMY.x, BASE_ENEMY.y, 'move');
+      } else {
+        // 基地车没跟上就等它（前提是它能动），别脱节，也别单独冲进塔射程
+        const eBaseT = units.find(v => v.isBaseTower && v.team === ENEMY);
+        if (eBaseT && eBaseT.speed > 0){
+          const uToGoal = Math.hypot(u.x - BASE_PLAYER.x, u.y - BASE_PLAYER.y);
+          const baseToGoal = Math.hypot(eBaseT.x - BASE_PLAYER.x, eBaseT.y - BASE_PLAYER.y);
+          if (uToGoal < baseToGoal - 260){
+            u.target = null;
+            setMoveTarget(u, eBaseT.x, eBaseT.y, 'move');
+            continue;
+          }
+        }
+
+        const pBaseTower = units.find(v => v.isBaseTower && v.team === PLAYER && !v.dead);
+        if (pBaseTower){
+          u.target = pBaseTower;
+          u.moveTo = null;
+          u.path = null;
+          u.mode = 'attack';
+        } else {
+          u.target = null;
+          setMoveTarget(u, BASE_PLAYER.x, BASE_PLAYER.y, 'attackMove');
+        }
+      }
+      continue;
+    }
+
+    // 兵够多：全军出去把门口的威胁清掉，别缩着
+    if (canCrush){
+      u.target = null;
+      setMoveTarget(u, threatTarget.x, threatTarget.y, 'attackMove');
+      continue;
+    }
+
+    // 兵力不够就回基地等集结，不单独出去送
+    // 但偷空旗的两个人例外：兵力再少也得去抢点，不然经济永远起不来
+    if (enemyRally && !enemyPush){
+      if (assigned && assigned.has(u) && targetFlag){
+        u.target = null;
+        setMoveTarget(u, targetFlag.x, targetFlag.y, 'attackMove');
+        continue;
+      }
+      u.target = null;
+      const a = u.seed;
+      setMoveTarget(u, BASE_ENEMY.x + Math.cos(a) * 110, BASE_ENEMY.y + Math.sin(a) * 110, 'move');
+      continue;
+    }
+
+    // 护卫队：跟着基地走，基地开到哪跟到哪；进圈了就守圈不动
+    if (guardHolders && guardHolders.has(u) && !enemyPush && threat === 0){
+      const dBaseNow = Math.hypot(u.x - BASE_ENEMY.x, u.y - BASE_ENEMY.y);
+      if (dBaseNow > 220){
+        u.target = null;
+        setMoveTarget(u, BASE_ENEMY.x, BASE_ENEMY.y, 'attackMove');
+      } else {
+        const foeG = findNearest(u, PLAYER);
+        const inRange = foeG && Math.hypot(foeG.x - u.x, foeG.y - u.y) < u.range;
+        u.target = inRange ? foeG : null;
+        u.moveTo = null;
+        u.path = null;
+        u.mode = inRange ? 'attack' : 'idle';
+      }
+      continue;
+    }
+
+    // 被分配到偷点的兵：路上遇到人多就绕开，别白送
+    if (assigned && assigned.has(u)){
+      const foeNear2 = nearCount(PLAYER, u.x, u.y, 240);
+      if (foeNear2 >= 2){
+        u.target = null;
+        setMoveTarget(u, BASE_ENEMY.x, BASE_ENEMY.y, 'move');
+        continue;
+      }
+      u.target = null;
+      setMoveTarget(u, targetFlag.x, targetFlag.y, 'attackMove');
+      continue;
+    }
+
+    const foe = findNearest(u, PLAYER);
+    const dFoe = foe ? Math.hypot(foe.x - u.x, foe.y - u.y) : Infinity;
+
+    // 只有贴脸（300 内）才交手，别被远处的主力勾走
+    if (foe && dFoe < aiParams.engageRange){
+      const myNear = nearCount(ENEMY, u.x, u.y, 340);
+      const foeNear = nearCount(PLAYER, u.x, u.y, 340);
+      if (enemyPush || myNear >= foeNear * 1.2){
+        // 集火：附近有主目标就打主目标，别一人一个
+        const useFocus = focus && !focus.dead &&
+          Math.hypot(focus.x - u.x, focus.y - u.y) < aiParams.focusRange;
+        u.target = useFocus ? focus : foe;
+        u.moveTo = null;
+        u.path = null;
+        u.mode = 'attack'; // 必须设成 attack，不然 idle 状态不会追过去
+      } else {
+        u.target = null;
+        setMoveTarget(u, BASE_ENEMY.x, BASE_ENEMY.y, 'move');
+      }
+      continue;
+    }
+
+    // 没分到任务：去占最近的非己方旗，占点不能停，停了就是等死
+    let bf = null, bd = Infinity;
+    for (const f of flags){
+      if (f.owner === ENEMY) continue;
+      const d = Math.hypot(f.x - u.x, f.y - u.y);
+      if (d < bd){ bd = d; bf = f; }
+    }
+    if (bf){
+      u.target = null;
+      setMoveTarget(u, bf.x, bf.y, 'attackMove');
+    } else {
+      // 全占了才回基地附近待命
+      u.target = null;
+      const sa = u.seed;
+      setMoveTarget(u, BASE_ENEMY.x + Math.cos(sa) * 130, BASE_ENEMY.y + Math.sin(sa) * 130, 'move');
+    }
+  }
+}
+
+function updateBases(dt){
+  for (const team of [PLAYER, ENEMY]){
+    baseTimer[team] -= dt;
+    if (baseTimer[team] <= 0){
+      baseTimer[team] = baseSpawnInterval(team);
+      spawnAtBase(team);
+    }
+  }
+}
+
+// 升级点：每 5 秒，每面己方旗给 1 点
+function updatePoints(dt){
+  pointTimer -= dt;
+  if (pointTimer > 0) return;
+  pointTimer = POINT_INTERVAL;
+  for (const team of [PLAYER, ENEMY]){
+    const n = flags.filter(f => f.owner === team).length;
+    upgradePoints[team] += n;
+  }
+  aiUpgrade();
+}
+
+// 攻守定位决定升级路线：攻方滚产兵，守方撑炮塔和光环
+function upgradeOrder(team){
+  const myFlags = flags.filter(f => f.owner === team).length;
+  // 旗少要先抢回来：产兵永远排第一；基地动力是翻盘/跑路的关键
+  if (myFlags <= 3) return ['spawn', 'aura', 'spd', 'gun', 'atk'];
+  if (myFlags >= 5) return ['spawn', 'spd', 'atk', 'gun', 'aura'];
+  return ['spawn', 'aura', 'atk', 'gun', 'spd'];
+}
+
+// 敌人升级：按攻守定位选路线
+function aiUpgrade(){
+  const up = upgrades[ENEMY];
+  const myN = units.filter(u => u.team === ENEMY && !u.isTower && !u.dead).length;
+  const foeN = units.filter(u => u.team === PLAYER && !u.isTower && !u.dead).length;
+  const foeHasFieldTower = units.some(u => u.isTower && !u.isBaseTower && u.team === PLAYER && !u.dead);
+
+  let order;
+  const base = upgradeOrder(ENEMY);
+  if (base[0] === 'gun' && foeN > myN * 1.4){
+    order = ['spawn', 'atk', 'gun', 'aura', 'spd'];       // 兵比对面少太多，先爆兵
+  } else if (foeHasFieldTower && base[0] !== 'spawn'){
+    order = ['atk', 'gun', 'spawn', 'aura', 'spd'];       // 对面有塔，先升拆塔
+  } else {
+    order = base;
+  }
+
+  // 扩张期：先抢旗补经济，产兵往后排
+  if (enemyExpandTimer > 0){
+    order = order.filter(k => k !== 'spawn').concat(['spawn']);
+  }
+
+  for (const key of order){
+    if (up[key] >= UPGRADE_MAX) continue;
+    const cost = UPGRADE_COST[up[key]];
+    if (upgradePoints[ENEMY] >= cost){
+      upgradePoints[ENEMY] -= cost;
+      up[key]++;
+      replayEvent('upgrade', { team: ENEMY, key, level: up[key] });
+      applyTowerUpgrades();
+      return;
+    }
+  }
+}
+
+function tryUpgrade(idx){
+  const key = UPGRADE_KEYS[idx];
+  if (!key) return;
+  const up = upgrades[PLAYER];
+  if (up[key] >= UPGRADE_MAX) return;
+  const cost = UPGRADE_COST[up[key]];
+  if (upgradePoints[PLAYER] < cost) return;
+  upgradePoints[PLAYER] -= cost;
+  up[key]++;
+  replayEvent('upgrade', { team: PLAYER, key, level: up[key] });
+  applyTowerUpgrades();
+  sfxUpgrade();
+  if (up[key] >= UPGRADE_MAX){
+    broadcast('【战报】科技研发完成：' + UPGRADE_NAMES[idx] + ' 已满级', 'good');
+  }
+}
+
+// 观战模式：玩家方也交给 AI 打
+function autoPlayerAI(dt){
+  if (!autoPlay || winner !== null) return;
+  autoTimer -= dt;
+  if (autoTimer > 0) return;
+  autoTimer = 1.2;
+
+  const mine = units.filter(u => u.team === PLAYER && !u.isTower && !u.dead);
+
+  // 升级也看攻守：旗多滚产兵，旗少撑炮塔/光环
+  const up = upgrades[PLAYER];
+  for (const key of upgradeOrder(PLAYER)){
+    if (up[key] >= UPGRADE_MAX) continue;
+    if (upgradePoints[PLAYER] >= UPGRADE_COST[up[key]]){
+      tryUpgrade(UPGRADE_KEYS.indexOf(key));
+      break;
+    }
+  }
+
+  if (!mine.length) return;
+
+  // 目标：最近的非己方旗
+  let target = null, bd = Infinity;
+  for (const f of flags){
+    if (f.owner === PLAYER) continue;
+    const d = Math.hypot(f.x - BASE_PLAYER.x, f.y - BASE_PLAYER.y);
+    if (d < bd){ bd = d; target = f; }
+  }
+
+  const myFlags = flags.filter(f => f.owner === PLAYER).length;
+  const push = mine.length >= 16 && myFlags >= 5;
+
+  // 敌人在打我家：全员回防，借塔和光环消耗它，别出去送
+  const baseThreat = units.some(u => u.team === ENEMY && !u.isTower && !u.dead &&
+    Math.hypot(u.x - BASE_PLAYER.x, u.y - BASE_PLAYER.y) < 480);
+
+  if (baseThreat && !push){
+    for (const u of mine){
+      u.target = null;
+      setMoveTarget(u, BASE_PLAYER.x, BASE_PLAYER.y, 'attackMove');
+    }
+    return;
+  }
+
+  if (push){
+    // 基地跟着挪过去，用炮塔帮忙清小兵、压基地回血
+    const pBase = units.find(u => u.isBaseTower && u.team === PLAYER && !u.dead);
+    if (pBase && !pBase.moveTo &&
+        Math.hypot(pBase.x - BASE_ENEMY.x, pBase.y - BASE_ENEMY.y) > 500){
+      pBase.moveTo = { x: BASE_ENEMY.x - 330, y: BASE_ENEMY.y };
+    }
+
+    // 兵力够了就全军压家，直接啃基地塔
+    const eTower = units.find(v => v.isBaseTower && v.team === ENEMY && !v.dead);
+    for (const u of mine){
+      if (eTower){
+        u.target = eTower;
+        u.moveTo = null;
+        u.path = null;
+        u.mode = 'attack';
+      } else {
+        u.target = null;
+        setMoveTarget(u, BASE_ENEMY.x, BASE_ENEMY.y, 'attackMove');
+      }
+    }
+  } else {
+    for (const u of mine){
+      if (u.target || u.moveTo) continue;
+      if (target) setMoveTarget(u, target.x, target.y, 'attackMove');
+    }
+  }
+
+  // 在己方旗上立塔
+  if (mine.length >= TOWER_COST + 3){
+    const own = flags.find(f => f.owner === PLAYER);
+    if (own && !units.some(v => v.isTower && !v.isBaseTower && v.team === PLAYER &&
+        Math.hypot(v.x - own.x, v.y - own.y) < 170)){
+      const group = mine.slice(0, TOWER_COST);
+      for (const u of group) u.dead = true;
+      spawnTower(PLAYER, own.x, own.y, false);
+      units = units.filter(u => !u.dead);
+    }
+  }
+}
+
+function pointInWall(x, y, pad){
+  for (const w of walls){
+    if (x > w.x - pad && x < w.x + w.w + pad && y > w.y - pad && y < w.y + w.h + pad) return true;
+  }
+  return false;
+}
+
+// 五个兵合成一座野外塔
+function tryBuildTower(){
+  if (winner !== null) return;
+  const sel = selectedPlayerUnits();
+  if (sel.length < TOWER_COST) return;
+
+  const group = sel.slice(0, TOWER_COST);
+  let cx = 0, cy = 0;
+  for (const u of group){ cx += u.x; cy += u.y; }
+  cx /= TOWER_COST;
+  cy /= TOWER_COST;
+
+  if (pointInWall(cx, cy, 30)) return;
+  for (const v of units){
+    if (v.isTower && !v.dead && Math.hypot(v.x - cx, v.y - cy) < 80) return;
+  }
+
+  for (const u of group) u.dead = true;
+  spawnTower(PLAYER, cx, cy, false);
+  units = units.filter(u => !u.dead);
+}
+
+// 基地塔没了就分胜负（野外塔不算）
+function checkWin(){
+  if (winner !== null) return;
+  const pTower = units.find(u => u.isBaseTower && u.team === PLAYER);
+  const eTower = units.find(u => u.isBaseTower && u.team === ENEMY);
+  if (!eTower){
+    winner = PLAYER;
+    if (!autoPlay){
+      sfxWin();
+      const left = units.filter(u => u.team === PLAYER && !u.isTower && !u.dead).length;
+      broadcast('【战报】切尔诺伯格已瘫痪，龙门安全了', 'good');
+      if (left < 8) broadcast('【战报】损失惨重，但阵地还在', 'good');
+    }
+  } else if (!pTower){
+    winner = ENEMY;
+    if (!autoPlay){
+      sfxLose();
+      broadcast('【战报】胜败乃兵家常事，下一次我们一定会赢回来', 'warn');
+    }
+  }
+}
+
+// 局势播报：每隔几秒看一次兵力差
+function checkIntel(dt){
+  intelTimer -= dt;
+  if (intelTimer > 0) return;
+  intelTimer = 5;
+  if (gameTime - lastIntelAt < 22) return;
+
+  const p = units.filter(u => u.team === PLAYER && !u.isTower && !u.dead).length;
+  const e = units.filter(u => u.team === ENEMY && !u.isTower && !u.dead).length;
+
+  if (p >= e + 8 && lastIntel !== 'good'){
+    broadcast('【军情】' + e + ' 对 ' + p + '，优势在我！', 'good');
+    lastIntel = 'good'; lastIntelAt = gameTime;
+  } else if (e >= p + 8 && lastIntel !== 'bad'){
+    broadcast('【军情】敌众我寡，建议收缩防线，依托移动城市消耗', 'warn');
+    lastIntel = 'bad'; lastIntelAt = gameTime;
+  } else if (Math.abs(p - e) <= 3){
+    lastIntel = '';
+  }
+}
+
+// 战报快照：每 5 秒记一次双方形势
+function recordSnapshot(dt){
+  if (!replay) return;
+  replayTimer -= dt;
+  if (replayTimer > 0) return;
+  replayTimer = 5;
+
+  const pt = units.find(u => u.isBaseTower && u.team === PLAYER);
+  const et = units.find(u => u.isBaseTower && u.team === ENEMY);
+  replay.snapshots.push({
+    t: +gameTime.toFixed(1),
+    pf: flags.filter(f => f.owner === PLAYER).length,
+    ef: flags.filter(f => f.owner === ENEMY).length,
+    pu: units.filter(u => u.team === PLAYER && !u.isTower).length,
+    eu: units.filter(u => u.team === ENEMY && !u.isTower).length,
+    pt: pt ? Math.round(pt.hp) : 0,
+    et: et ? Math.round(et.hp) : 0
+  });
+}
+
+function update(dt){
+  if (gameState !== 'playing') return;
+  if (winner !== null) return;
+  gameTime += dt;
+  animTime += dt;
+  if (sfxShotCd > 0) sfxShotCd -= dt;
+  updateCamera(dt);
+  enemyAI(dt);
+  for (const u of units) if (!u.dead) updateUnit(u, dt);
+
+  // 用位移推朝向：往哪走头就朝哪
+  for (const u of units){
+    // 一给移动命令就立刻转头，不等走起来
+    if (u.moveTo){
+      const mx = u.moveTo.x - u.x, my = u.moveTo.y - u.y;
+      if (mx * mx + my * my > 9) u.facing = Math.atan2(my, mx);
+    }
+    if (u.px !== undefined){
+      const dx = u.x - u.px, dy = u.y - u.py;
+      if (dx * dx + dy * dy > 0.4) u.facing = Math.atan2(dy, dx);
+    }
+    u.px = u.x; u.py = u.y;
+  }
+
+  separate();
+  resolveWalls();
+  clampAll();
+  updateFlags(dt);
+  updateBases(dt);
+  updatePoints(dt);
+  updateBaseHeal(dt);
+  autoPlayerAI(dt);
+  units = units.filter(u => !u.dead);
+  effects = effects.filter(f => (f.life -= dt) > 0);
+  recordSnapshot(dt);
+  checkWin();
+  checkIntel(dt);
+}
+
+// 基地受伤时，圈里的己方兵会被基地一点点吃掉来续命
+function updateBaseHeal(dt){
+  for (const team of [PLAYER, ENEMY]){
+    const tower = units.find(u => u.isBaseTower && u.team === team);
+    if (!tower || tower.dead || tower.hp >= tower.maxHp) continue;
+
+    let fed = 0;
+    for (const u of units){
+      if (u.team !== team || u.isTower || u.dead) continue;
+      if (Math.hypot(u.x - tower.x, u.y - tower.y) > BASE_AURA_R) continue;
+      u.hp -= 5 * dt;
+      if (u.hp <= 0){ u.hp = 0; u.dead = true; }
+      fed++;
+    }
+    if (fed > 0) tower.hp = Math.min(tower.maxHp, tower.hp + fed * 10 * dt);
+  }
+}
+
+// ---------------- 绘制 ----------------
+function drawGrid(){
+  const g = 48;
+  const x0 = Math.floor(camX / g) * g;
+  const y0 = Math.floor(camY / g) * g;
+  const x1 = camX + W;
+  const y1 = camY + H;
+
+  // 地面：放大平铺 + 每块不同明暗，打乱重复感
+  if (IMG.ground && IMG.ground.complete && IMG.ground.naturalWidth){
+    const T = 420;
+    const tx0 = Math.floor(camX / T) * T;
+    const ty0 = Math.floor(camY / T) * T;
+    for (let x = tx0; x < x1 + T; x += T){
+      for (let y = ty0; y < y1 + T; y += T){
+        ctx.drawImage(IMG.ground, x, y, T, T);
+        // 用坐标算一个稳定的明暗偏移，同一块每次都一样
+        const n = Math.sin(x * 0.011) * Math.cos(y * 0.017);
+        if (n > 0){
+          ctx.fillStyle = 'rgba(0,0,0,' + (n * 0.16).toFixed(3) + ')';
+        } else {
+          ctx.fillStyle = 'rgba(255,255,255,' + (-n * 0.05).toFixed(3) + ')';
+        }
+        ctx.fillRect(x, y, T, T);
+      }
+    }
+  }
+
+  // 指挥终端那一层：整体压暗 + 网格
+  ctx.fillStyle = 'rgba(6,14,22,.42)';
+  ctx.fillRect(camX, camY, W, H);
+
+  ctx.strokeStyle = 'rgba(120,180,255,.13)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = x0; x <= x1; x += g){ ctx.moveTo(x, y0); ctx.lineTo(x, y1); }
+  for (let y = y0; y <= y1; y += g){ ctx.moveTo(x0, y); ctx.lineTo(x1, y); }
+  ctx.stroke();
+
+  // 粗网格，每 4 格一条，更像终端
+  const G4 = g * 4;
+  ctx.strokeStyle = 'rgba(120,180,255,.2)';
+  ctx.beginPath();
+  for (let x = Math.floor(camX / G4) * G4; x <= x1; x += G4){ ctx.moveTo(x, y0); ctx.lineTo(x, y1); }
+  for (let y = Math.floor(camY / G4) * G4; y <= y1; y += G4){ ctx.moveTo(x0, y); ctx.lineTo(x1, y); }
+  ctx.stroke();
+
+  // 世界边界
+  ctx.strokeStyle = 'rgba(255,255,255,.12)';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(0, 0, WORLD_W, WORLD_H);
+}
+
+// 基地：外面一圈是光环，里面能打得更远、挨打更肉
+function drawBases(){
+  const pairs = [[BASE_PLAYER, PLAYER], [BASE_ENEMY, ENEMY]];
+  for (const [base, team] of pairs){
+    const col = team === PLAYER ? 'rgba(78,161,255,.4)' : 'rgba(255,91,91,.4)';
+    const dim = team === PLAYER ? 'rgba(78,161,255,.07)' : 'rgba(255,91,91,.07)';
+    const aura = team === PLAYER ? 'rgba(78,161,255,.16)' : 'rgba(255,91,91,.16)';
+
+    // 光环范围
+    ctx.beginPath();
+    ctx.arc(base.x, base.y, BASE_AURA_R, 0, Math.PI * 2);
+    ctx.fillStyle = aura;
+    ctx.fill();
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 1.5;
+    ctx.setLineDash([4, 10]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // 基地本体
+    ctx.beginPath();
+    ctx.arc(base.x, base.y, 60, 0, Math.PI * 2);
+    ctx.fillStyle = dim;
+    ctx.fill();
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    ctx.fillStyle = col;
+    ctx.font = '13px system-ui, "Microsoft YaHei", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText(team === PLAYER ? '龙门' : '切尔诺伯格', base.x, base.y + BASE_AURA_R + 20);
+  }
+}
+
+function drawWalls(){
+  for (const w of walls){
+    // 投影：往右下偏一点，看着像抬起来一层
+    ctx.fillStyle = 'rgba(0,0,0,.55)';
+    ctx.fillRect(w.x + 8, w.y + 10, w.w, w.h);
+
+    // 用地面贴图填，但更亮更实，是个实心块
+    if (IMG.ground && IMG.ground.complete && IMG.ground.naturalWidth){
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(w.x, w.y, w.w, w.h);
+      ctx.clip();
+      ctx.drawImage(IMG.ground, w.x, w.y, w.w, w.h);
+      ctx.fillStyle = 'rgba(150,175,205,.22)';
+      ctx.fillRect(w.x, w.y, w.w, w.h);
+      ctx.restore();
+    } else {
+      ctx.fillStyle = '#2b3442';
+      ctx.fillRect(w.x, w.y, w.w, w.h);
+    }
+
+    // 顶面高光 + 边框
+    ctx.strokeStyle = 'rgba(190,215,255,.3)';
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(w.x, w.y, w.w, w.h);
+    ctx.strokeStyle = 'rgba(255,255,255,.12)';
+    ctx.beginPath();
+    ctx.moveTo(w.x, w.y);
+    ctx.lineTo(w.x + w.w, w.y);
+    ctx.stroke();
+  }
+}
+
+function drawFlags(){
+  for (const f of flags){
+    let col = '#8b949e';
+    let ring = 'rgba(200,220,255,.35)';
+    if (f.owner === PLAYER){ col = '#4ea1ff'; ring = 'rgba(78,161,255,.6)'; }
+    else if (f.owner === ENEMY){ col = '#ff5b5b'; ring = 'rgba(255,91,91,.6)'; }
+
+    ctx.beginPath();
+    ctx.arc(f.x, f.y, f.r, 0, Math.PI * 2);
+    ctx.strokeStyle = ring;
+    ctx.lineWidth = 2.5;
+    ctx.setLineDash([12, 8]);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.beginPath();
+    ctx.arc(f.x, f.y, 9, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(0,0,0,.5)';
+    ctx.fill();
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 2;
+    ctx.stroke();
+
+    // 旗帜点：先在地面压一块暗影，像扎进土里
+    const sh = ctx.createRadialGradient(f.x, f.y + 10, 2, f.x, f.y + 10, 44);
+    sh.addColorStop(0, 'rgba(0,0,0,.55)');
+    sh.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = sh;
+    ctx.beginPath();
+    ctx.ellipse(f.x, f.y + 10, 42, 20, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 旗帜点：用水晶贴图，归属靠颜色光晕区分
+    if (IMG.flag && IMG.flag.complete && IMG.flag.naturalWidth){
+      ctx.save();
+      ctx.shadowColor = col;
+      ctx.shadowBlur = 14;
+      ctx.drawImage(IMG.flag, f.x - 26, f.y - 44, 52, 52);
+      ctx.restore();
+    } else {
+      ctx.beginPath();
+      ctx.moveTo(f.x, f.y);
+      ctx.lineTo(f.x, f.y - 46);
+      ctx.strokeStyle = '#c9d1d9';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(f.x, f.y - 46);
+      ctx.lineTo(f.x + 26, f.y - 36);
+      ctx.lineTo(f.x, f.y - 26);
+      ctx.closePath();
+      ctx.fillStyle = col;
+      ctx.fill();
+    }
+
+    if (f.capture > 0 && f.capturer !== null){
+      const bx = f.x - 22, by = f.y + 12, bw = 44, bh = 5;
+      ctx.fillStyle = 'rgba(0,0,0,.6)';
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.fillStyle = f.capturer === PLAYER ? '#4ea1ff' : '#ff5b5b';
+      ctx.fillRect(bx, by, bw * f.capture / 100, bh);
+    }
+
+    if (f.owner !== null){
+      ctx.font = '11px system-ui, "Microsoft YaHei", sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = 'rgba(255,255,255,.55)';
+      ctx.fillText(Math.ceil(f.spawnTimer) + 's', f.x, f.y + 34);
+    }
+  }
+}
+
+function drawUnit(u){
+  const col = u.team === PLAYER ? '#4ea1ff' : '#ff5b5b';
+
+  // 防御塔
+  if (u.isTower){
+    if (u.isBaseTower){
+      if (IMG.base && IMG.base.complete && IMG.base.naturalWidth){
+        // 白底图用 multiply 去底；车头跟着移动方向转
+        ctx.save();
+        ctx.translate(u.x, u.y);
+        ctx.rotate(u.facing + Math.PI / 2);
+        ctx.globalCompositeOperation = 'multiply';
+        ctx.drawImage(IMG.base, 0, 0, 1400, 1400, -66, -66, 132, 132);
+        ctx.restore();
+      } else {
+        ctx.fillStyle = '#161d28';
+        ctx.fillRect(u.x - u.r, u.y - u.r, u.r * 2, u.r * 2);
+      }
+    } else {
+      if (IMG.turret && IMG.turret.complete && IMG.turret.naturalWidth){
+        // 只要炮头：整张裁好的炮塔图，绕塔心转
+        ctx.save();
+        ctx.translate(u.x, u.y);
+        ctx.rotate(u.aim + Math.PI / 2);
+        ctx.drawImage(IMG.turret, -30, -30, 60, 60);
+        ctx.restore();
+      } else {
+        ctx.fillStyle = '#161d28';
+        ctx.fillRect(u.x - u.r, u.y - u.r, u.r * 2, u.r * 2);
+      }
+    }
+
+    // 队伍色框
+    ctx.strokeStyle = col;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(u.x - u.r, u.y - u.r, u.r * 2, u.r * 2);
+
+    // 基地自带炮口：小黄点
+    if (u.isBaseTower){
+      const guns = towerGuns(u);
+      for (let i = 0; i < guns; i++){
+        const a = (i / guns) * Math.PI * 2 - Math.PI / 2;
+        const gx = u.x + Math.cos(a) * (u.r + 7);
+        const gy = u.y + Math.sin(a) * (u.r + 7);
+        ctx.beginPath();
+        ctx.arc(gx, gy, 3.2, 0, Math.PI * 2);
+        ctx.fillStyle = '#ffd166';
+        ctx.fill();
+      }
+    }
+
+    const hpw = 70, hpx = u.x - 35, hpy = u.y - u.r - 18;
+    ctx.fillStyle = 'rgba(0,0,0,.65)';
+    ctx.fillRect(hpx, hpy, hpw, 7);
+    ctx.fillStyle = u.team === PLAYER ? '#6ef08a' : '#ff7a7a';
+    ctx.fillRect(hpx, hpy, hpw * Math.max(0, u.hp / u.maxHp), 7);
+    ctx.strokeStyle = 'rgba(255,255,255,.25)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(hpx, hpy, hpw, 7);
+    return;
+  }
+
+  if (u.selected){
+    ctx.beginPath();
+    ctx.arc(u.x, u.y, u.r + 6, 0, Math.PI * 2);
+    ctx.strokeStyle = '#7dffb8';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+
+  // 在自家基地光环里：金圈表示正在吃射程/减伤加成
+  if (inOwnBase(u)){
+    ctx.beginPath();
+    ctx.arc(u.x, u.y, u.r + 4, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(255,209,102,.35)';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+
+  // 兵：序列帧动画，走起来才切帧
+  const img = u.team === PLAYER ? IMG.soldierP : IMG.soldierE;
+  if (img && img.complete && img.naturalWidth){
+    const frames = 6;
+    const fw = img.naturalWidth / frames;
+    const fh = img.naturalHeight;
+    const moving = !!u.moveTo || !!u.target || u.retreating;
+    const fi = moving ? Math.floor(animTime * 5) % frames : 0;
+    const dw = 30;
+    const dh = dw * fh / fw;
+    // 面朝哪边就翻哪边，别只会朝一个方向
+    const flip = Math.cos(u.facing) < 0;
+    if (flip){
+      ctx.save();
+      ctx.translate(u.x, u.y);
+      ctx.scale(-1, 1);
+      ctx.drawImage(img, fi * fw, 0, fw, fh, -dw / 2, -dh / 2, dw, dh);
+      ctx.restore();
+    } else {
+      ctx.drawImage(img, fi * fw, 0, fw, fh, u.x - dw / 2, u.y - dh / 2, dw, dh);
+    }
+  } else {
+    ctx.beginPath();
+    ctx.arc(u.x, u.y, u.r, 0, Math.PI * 2);
+    ctx.fillStyle = col;
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,.5)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+
+  const hpw = u.r * 2, hpx = u.x - u.r, hpy = u.y - u.r - 9;
+  ctx.fillStyle = 'rgba(0,0,0,.55)';
+  ctx.fillRect(hpx, hpy, hpw, 4);
+  ctx.fillStyle = u.team === PLAYER ? '#6ef08a' : '#ff7a7a';
+  ctx.fillRect(hpx, hpy, hpw * Math.max(0, u.hp / u.maxHp), 4);
+
+  if (u.retreating){
+    const ty = u.y - u.r - 15;
+    ctx.fillStyle = '#ffd166';
+    ctx.beginPath();
+    ctx.moveTo(u.x, ty + 6);
+    ctx.lineTo(u.x - 4.5, ty);
+    ctx.lineTo(u.x + 4.5, ty);
+    ctx.closePath();
+    ctx.fill();
+  }
+}
+
+function drawEffects(){
+  for (const f of effects){
+    ctx.strokeStyle = 'rgba(255,255,255,' + (f.life / f.max) + ')';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(f.x1, f.y1);
+    ctx.lineTo(f.x2, f.y2);
+    ctx.stroke();
+  }
+}
+
+function drawDrag(){
+  if (!drag) return;
+  const x = Math.min(drag.x0, drag.x1);
+  const y = Math.min(drag.y0, drag.y1);
+  const w = Math.abs(drag.x1 - drag.x0);
+  const h = Math.abs(drag.y1 - drag.y0);
+  ctx.fillStyle = 'rgba(125,255,184,.12)';
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = 'rgba(125,255,184,.9)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x, y, w, h);
+}
+
+function mmRect(){
+  const w = 200;
+  const h = w * WORLD_H / WORLD_W;
+  return { x: W - w - 16, y: H - h - 16, w, h };
+}
+
+function drawMinimap(){
+  const r = mmRect();
+  ctx.fillStyle = 'rgba(13,17,23,.85)';
+  ctx.fillRect(r.x, r.y, r.w, r.h);
+  ctx.strokeStyle = 'rgba(255,255,255,.2)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(r.x, r.y, r.w, r.h);
+
+  const sx = r.w / WORLD_W, sy = r.h / WORLD_H;
+
+  for (const w of walls){
+    ctx.fillStyle = 'rgba(255,255,255,.18)';
+    ctx.fillRect(r.x + w.x * sx, r.y + w.y * sy, Math.max(1, w.w * sx), Math.max(1, w.h * sy));
+  }
+
+  for (const f of flags){
+    ctx.fillStyle = f.owner === PLAYER ? '#4ea1ff' : f.owner === ENEMY ? '#ff5b5b' : '#8b949e';
+    ctx.fillRect(r.x + f.x * sx - 2.5, r.y + f.y * sy - 2.5, 5, 5);
+  }
+
+  const bases = [[BASE_PLAYER, PLAYER], [BASE_ENEMY, ENEMY]];
+  for (const [b, team] of bases){
+    ctx.strokeStyle = team === PLAYER ? 'rgba(78,161,255,.7)' : 'rgba(255,91,91,.7)';
+    ctx.beginPath();
+    ctx.arc(r.x + b.x * sx, r.y + b.y * sy, 3, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+
+  for (const u of units){
+    if (u.team === ENEMY && !isVisible(u)) continue; // 小地图也吃迷雾
+    ctx.fillStyle = u.team === PLAYER ? '#4ea1ff' : '#ff5b5b';
+    ctx.fillRect(r.x + u.x * sx - 1, r.y + u.y * sy - 1, 2, 2);
+  }
+
+  ctx.strokeStyle = 'rgba(255,255,255,.5)';
+  ctx.strokeRect(r.x + camX * sx, r.y + camY * sy, W * sx, H * sy);
+}
+
+function drawHUD(){
+  const selCount = selectedPlayerUnits().length;
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+
+  ctx.fillStyle = selCount > 0 ? '#7dffb8' : 'rgba(255,255,255,.4)';
+  ctx.font = 'bold 14px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillText('已选中 ' + selCount + ' 个', 16, 28);
+
+  if (attackPending){
+    ctx.fillStyle = '#ffd166';
+    ctx.fillText('攻击移动：点一个地方', 16, autoPlay ? 72 : 50);
+  }
+
+  if (autoPlay){
+    ctx.fillStyle = '#ffd166';
+    ctx.fillText('观战模式：玩家方也由 AI 操作（G 关闭）', 16, 50);
+  }
+
+  const p = units.filter(u => u.team === PLAYER).length;
+  const e = units.filter(u => u.team === ENEMY).length;
+  ctx.textAlign = 'right';
+  ctx.font = '13px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillStyle = '#4ea1ff';
+  ctx.fillText('我方 ' + p, W - 16, 28);
+  ctx.fillStyle = '#ff5b5b';
+  ctx.fillText('敌方 ' + e, W - 16, 48);
+  if (enemyPush){
+    ctx.fillStyle = '#ffd166';
+    ctx.fillText('敌方正在全军进攻！', W - 16, 68);
+  }
+
+  // 旗帜统计
+  const mine = flags.filter(f => f.owner === PLAYER).length;
+  const theirs = flags.filter(f => f.owner === ENEMY).length;
+  const neutral = flags.length - mine - theirs;
+  ctx.textAlign = 'center';
+  ctx.font = '13px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillStyle = '#4ea1ff';
+  ctx.fillText('我方旗 ' + mine, W / 2 - 90, 28);
+  ctx.fillStyle = 'rgba(255,255,255,.35)';
+  ctx.fillText('中立 ' + neutral, W / 2, 28);
+  ctx.fillStyle = '#ff5b5b';
+  ctx.fillText('敌方旗 ' + theirs, W / 2 + 90, 28);
+
+  ctx.textAlign = 'left';
+  ctx.fillStyle = 'rgba(255,255,255,.55)';
+  ctx.font = '13px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillText('左键拖框选  ·  空格全选  ·  右键移动  ·  A = 攻击移动  ·  1-5 升级  ·  6 = 10 兵建塔  ·  G = 观战  ·  M = 静音  ·  R 重开', 16, H - 40);
+  ctx.fillStyle = 'rgba(255,255,255,.35)';
+  ctx.fillText('鼠标贴屏幕边缘滚地图  ·  点小地图瞬移  ·  旗子和基地都会产兵  ·  基地光环内射程更远、更抗打', 16, H - 20);
+
+  drawUpgradePanel();
+}
+
+function drawUpgradePanel(){
+  const up = upgrades[PLAYER];
+  const pts = upgradePoints[PLAYER];
+  const x0 = 16;
+  const y0 = H - 128;
+
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'alphabetic';
+  ctx.font = '11px ui-monospace, Consolas, monospace';
+  ctx.fillStyle = 'rgba(125,255,184,.9)';
+  ctx.fillText('SYS.UPGRADE  //  点数 ' + pts + '  ·  敌 ' + upgradePoints[ENEMY], x0, y0 - 10);
+
+  for (let i = 0; i < UPGRADE_KEYS.length; i++){
+    const key = UPGRADE_KEYS[i];
+    const lvl = up[key];
+    const maxed = lvl >= UPGRADE_MAX;
+    const cost = maxed ? 0 : UPGRADE_COST[lvl];
+    const canBuy = !maxed && pts >= cost;
+    const bx = x0 + i * 88;
+    const by = y0;
+    const w = 82, h = 46;
+
+    // 圆角按钮
+    ctx.beginPath();
+    ctx.roundRect(bx, by, w, h, 5);
+    ctx.fillStyle = maxed ? 'rgba(24,52,40,.8)' : 'rgba(12,20,30,.82)';
+    ctx.fill();
+    ctx.strokeStyle = maxed ? 'rgba(125,255,184,.55)'
+                    : canBuy ? 'rgba(120,200,255,.55)'
+                    : 'rgba(110,150,190,.2)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // 左上角小标签
+    ctx.font = '10px ui-monospace, Consolas, monospace';
+    ctx.fillStyle = canBuy ? 'rgba(120,200,255,.95)' : 'rgba(140,170,200,.45)';
+    ctx.fillText('' + (i + 1), bx + 7, by + 15);
+
+    // 名称
+    ctx.font = '13px system-ui, "Microsoft YaHei", sans-serif';
+    ctx.fillStyle = maxed ? '#7dffb8' : 'rgba(235,245,255,.95)';
+    ctx.fillText(UPGRADE_NAMES[i], bx + 7, by + 31);
+
+    // 等级 + 花费
+    ctx.font = '10px ui-monospace, Consolas, monospace';
+    ctx.fillStyle = maxed ? 'rgba(125,255,184,.8)' : 'rgba(160,190,220,.6)';
+    ctx.fillText(maxed ? 'MAX' : 'Lv' + lvl + '  ' + cost + 'pt', bx + 7, by + 43);
+
+    // 右侧等级条
+    const barY = by + 6;
+    ctx.fillStyle = 'rgba(255,255,255,.1)';
+    ctx.fillRect(bx + w - 6, barY, 3, h - 12);
+    const barH = (h - 12) * (lvl / UPGRADE_MAX);
+    ctx.fillStyle = maxed ? 'rgba(125,255,184,.85)' : 'rgba(120,200,255,.7)';
+    ctx.fillRect(bx + w - 6, barY + (h - 12) - barH, 3, barH);
+  }
+
+  // 建塔按钮：跟升级键排在一起
+  const sel = selectedPlayerUnits().length;
+  const canBuild = sel >= TOWER_COST;
+  const bx = x0 + UPGRADE_KEYS.length * 88;
+  const by = y0;
+  const w = 82, h = 46;
+
+  ctx.beginPath();
+  ctx.roundRect(bx, by, w, h, 5);
+  ctx.fillStyle = canBuild ? 'rgba(46,34,14,.85)' : 'rgba(12,20,30,.82)';
+  ctx.fill();
+  ctx.strokeStyle = canBuild ? 'rgba(255,209,102,.65)' : 'rgba(110,150,190,.2)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  ctx.font = '10px ui-monospace, Consolas, monospace';
+  ctx.fillStyle = canBuild ? 'rgba(255,209,102,.95)' : 'rgba(140,170,200,.45)';
+  ctx.fillText('6', bx + 7, by + 15);
+
+  ctx.font = '13px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillStyle = canBuild ? 'rgba(255,235,200,.95)' : 'rgba(235,245,255,.5)';
+  ctx.fillText('建塔', bx + 7, by + 31);
+
+  ctx.font = '10px ui-monospace, Consolas, monospace';
+  ctx.fillStyle = canBuild ? 'rgba(255,209,102,.8)' : 'rgba(160,190,220,.5)';
+  ctx.fillText(sel + '/' + TOWER_COST + ' 兵', bx + 7, by + 43);
+}
+
+// 这个位置在不在玩家视野里
+function isVisible(u){
+  for (const p of units){
+    if (p.team !== PLAYER || p.dead) continue;
+    const r = p.isTower ? 520 : 175;
+    const dx = p.x - u.x, dy = p.y - u.y;
+    if (dx * dx + dy * dy < r * r) return true;
+  }
+  return false;
+}
+
+// 战争迷雾：自己兵有小人视野，基地塔有一大圈视野
+function drawFog(){
+  const dpr = window.devicePixelRatio || 1;
+  fogCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  fogCtx.clearRect(0, 0, W, H);
+  fogCtx.fillStyle = 'rgba(4,6,10,0.82)';
+  fogCtx.fillRect(0, 0, W, H);
+  fogCtx.globalCompositeOperation = 'destination-out';
+
+  for (const u of units){
+    if (u.team !== PLAYER || u.dead) continue;
+    const sx = u.x - camX, sy = u.y - camY;
+    const r = u.isTower ? 520 : 175;
+    if (sx < -r || sy < -r || sx > W + r || sy > H + r) continue;
+    const g = fogCtx.createRadialGradient(sx, sy, r * 0.6, sx, sy, r);
+    g.addColorStop(0, 'rgba(0,0,0,1)');
+    g.addColorStop(1, 'rgba(0,0,0,0)');
+    fogCtx.fillStyle = g;
+    fogCtx.beginPath();
+    fogCtx.arc(sx, sy, r, 0, Math.PI * 2);
+    fogCtx.fill();
+  }
+
+  fogCtx.globalCompositeOperation = 'source-over';
+  ctx.drawImage(fogCvs, 0, 0, W, H);
+}
+
+function broadcast(text, kind){
+  broadcasts.push({ text, kind: kind || 'info', life: 9 });
+  if (broadcasts.length > 10) broadcasts.shift();
+}
+
+function titleLayout(){
+  const px = W * 0.60;
+  const pw = W * 0.34;
+  const py = H * 0.07;
+  const ph = H * 0.54;
+  return { lx: W * 0.28, px, pw, py, ph, nameY: py + ph + 36, sliderY: py + ph + 64 };
+}
+
+function startBtnRect(){
+  const L = titleLayout();
+  return { x: L.lx - 130, y: H * 0.70, w: 260, h: 58 };
+}
+
+function startGame(){
+  initAudio();
+  restart();
+  // 难度：敌人开局就带这么多升级
+  for (const k of UPGRADE_KEYS) upgrades[ENEMY][k] = diffRoll[k] || 0;
+  applyTowerUpgrades();
+  gameState = 'playing';
+  broadcast('【军情】发现一座乌萨斯移动城市正在向我方接近', 'warn');
+  broadcast('【军情】目标识别：N' + difficulty, 'warn');
+}
+
+function sliderRect(){
+  const L = titleLayout();
+  return { x: L.px, y: L.sliderY, w: L.pw, h: 18 };
+}
+
+function drawTitle(){
+  const L = titleLayout();
+
+  ctx.fillStyle = '#05090f';
+  ctx.fillRect(0, 0, W, H);
+
+  // 背景网格
+  ctx.strokeStyle = 'rgba(80,140,200,.04)';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  for (let x = 0; x < W; x += 56){ ctx.moveTo(x, 0); ctx.lineTo(x, H); }
+  for (let y = 0; y < H; y += 56){ ctx.moveTo(0, y); ctx.lineTo(W, y); }
+  ctx.stroke();
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'alphabetic';
+
+  // ---------- 左边：龙门徽章 ----------
+  const s = Math.min(W, H) * 0.32;
+  if (IMG.logo && IMG.logo.complete && IMG.logo.naturalWidth){
+    ctx.globalAlpha = 0.95;
+    ctx.drawImage(IMG.logo, L.lx - s / 2, H * 0.09, s, s);
+    ctx.globalAlpha = 1;
+  }
+
+  ctx.shadowColor = 'rgba(120,200,255,.5)';
+  ctx.shadowBlur = 22;
+  ctx.fillStyle = '#eaf4ff';
+  ctx.font = 'bold 46px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillText(TITLE.name, L.lx, H * 0.585);
+  ctx.shadowBlur = 0;
+
+  ctx.fillStyle = 'rgba(150,190,230,.6)';
+  ctx.font = '11px ui-monospace, Consolas, monospace';
+  ctx.fillText('LUNG MEN GUARD BUREAU  //  DEFENSE COMMAND', L.lx, H * 0.62);
+
+  // 开始按钮
+  const r = startBtnRect();
+  const hover = mouseX >= r.x && mouseX <= r.x + r.w && mouseY >= r.y && mouseY <= r.y + r.h;
+  ctx.beginPath();
+  ctx.roundRect(r.x, r.y, r.w, r.h, 6);
+  ctx.fillStyle = hover ? 'rgba(42,88,130,.95)' : 'rgba(22,40,60,.9)';
+  ctx.fill();
+  ctx.strokeStyle = hover ? 'rgba(150,220,255,.95)' : 'rgba(110,180,230,.6)';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  ctx.fillStyle = hover ? '#ffffff' : '#cfe9ff';
+  ctx.font = 'bold 21px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillText('开始指挥', L.lx, r.y + 37);
+
+  // ---------- 右边：难度立绘 ----------
+  const even = difficulty - (difficulty % 2);
+  const img = DIFF_IMGS[even];
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(L.px, L.py, L.pw, L.ph);
+  ctx.clip();
+  if (img && img.complete && img.naturalWidth){
+    const sc = Math.max(L.pw / img.width, L.ph / img.height);
+    const dw = img.width * sc, dh = img.height * sc;
+    ctx.drawImage(img, L.px + (L.pw - dw) / 2, L.py + (L.ph - dh) / 2, dw, dh);
+  }
+  // 谍报滤镜：青绿 + 扫描线
+  ctx.fillStyle = 'rgba(16,54,42,.42)';
+  ctx.fillRect(L.px, L.py, L.pw, L.ph);
+  ctx.fillStyle = 'rgba(0,0,0,.12)';
+  for (let y = L.py; y < L.py + L.ph; y += 4) ctx.fillRect(L.px, y, L.pw, 2);
+  ctx.restore();
+
+  ctx.strokeStyle = 'rgba(120,255,180,.32)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(L.px, L.py, L.pw, L.ph);
+
+  // 名字：两个词叠在一起，前两字完全重合，只有最后一个字在渐变
+  const t = Math.max(0, Math.min(1, (difficulty - 4) / 8));
+  ctx.font = 'bold 30px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillStyle = '#e8fff0';
+  ctx.globalAlpha = 1 - t;
+  ctx.fillText('塔露拉', L.px + L.pw / 2, L.nameY);
+  ctx.globalAlpha = t;
+  ctx.fillText('塔露夯', L.px + L.pw / 2, L.nameY);
+  ctx.globalAlpha = 1;
+
+  ctx.fillStyle = 'rgba(140,220,180,.7)';
+  ctx.font = '11px ui-monospace, Consolas, monospace';
+  ctx.fillText('N' + difficulty + ' / N' + DIFF_MAX, L.px + L.pw / 2, L.nameY + 17);
+
+  // 滑块
+  const trackY = L.sliderY;
+  ctx.fillStyle = 'rgba(0,0,0,.55)';
+  ctx.fillRect(L.px, trackY - 2, L.pw, 4);
+  ctx.fillStyle = 'rgba(120,255,180,.75)';
+  ctx.fillRect(L.px, trackY - 2, L.pw * (difficulty / DIFF_MAX), 4);
+  for (let i = 0; i <= DIFF_MAX; i++){
+    const tx = L.px + L.pw * i / DIFF_MAX;
+    ctx.fillStyle = i <= difficulty ? 'rgba(130,255,190,.8)' : 'rgba(200,225,210,.2)';
+    ctx.fillRect(tx - 1, trackY - 8, 2, 6);
+  }
+  const hx = L.px + L.pw * (difficulty / DIFF_MAX);
+  ctx.beginPath();
+  ctx.arc(hx, trackY, 8, 0, Math.PI * 2);
+  ctx.fillStyle = '#9dffc4';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(0,0,0,.7)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // 这一档随机到的升级
+  const gap = 4;
+  const bw = (L.pw - gap * (UPGRADE_KEYS.length - 1)) / UPGRADE_KEYS.length;
+  const by = trackY + 22;
+  for (let i = 0; i < UPGRADE_KEYS.length; i++){
+    const k = UPGRADE_KEYS[i];
+    const bx = L.px + i * (bw + gap);
+    ctx.fillStyle = 'rgba(0,10,8,.55)';
+    ctx.fillRect(bx, by, bw, 32);
+    ctx.strokeStyle = 'rgba(120,255,180,.25)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(bx, by, bw, 32);
+    ctx.fillStyle = 'rgba(150,220,180,.8)';
+    ctx.font = '10px system-ui, "Microsoft YaHei", sans-serif';
+    ctx.fillText(UPGRADE_NAMES[i], bx + bw / 2, by + 13);
+    ctx.fillStyle = '#e8fff0';
+    ctx.font = 'bold 12px ui-monospace, Consolas, monospace';
+    ctx.fillText(diffRoll[k] + '/' + UPGRADE_MAX, bx + bw / 2, by + 27);
+  }
+
+  // 底部提示 + 版权
+  ctx.fillStyle = 'rgba(130,170,210,.4)';
+  ctx.font = '11px ui-monospace, Consolas, monospace';
+  ctx.fillText('拖动右侧滑块调整难度 · 每次拖动随机重掷升级分配', W / 2, H - 58);
+
+  ctx.fillStyle = 'rgba(110,140,175,.3)';
+  ctx.font = '11px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillText('著作权所有：海猫　·　制作社团：水獭馆　·　程序员：一条蓝色大肥鱼', W / 2, H - 30);
+}
+
+function drawBroadcasts(){
+  for (const b of broadcasts) b.life -= 1 / 60;
+  broadcasts = broadcasts.filter(b => b.life > 0);
+
+  const list = broadcasts.slice(-10);
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'alphabetic';
+  let y = 340;   // 底部锚点：新消息从这儿往上顶
+  for (let i = list.length - 1; i >= 0; i--){
+    const b = list[i];
+    const a = Math.min(1, b.life / 1.6);
+    const col = b.kind === 'warn' ? '#ffb08a' : b.kind === 'good' ? '#8dffc0' : '#9ecfff';
+    ctx.globalAlpha = a;
+    ctx.font = '14px system-ui, "Microsoft YaHei", sans-serif';
+    ctx.fillStyle = 'rgba(0,0,0,.55)';
+    const tw = ctx.measureText(b.text).width;
+    ctx.fillRect(W - 28 - tw - 8, y - 15, tw + 16, 22);
+    ctx.fillStyle = col;
+    ctx.fillText(b.text, W - 28, y);
+    y -= 24;
+  }
+  ctx.globalAlpha = 1;
+}
+
+function draw(){
+  // 竖屏不给玩，提示横过来
+  if (H > W * 1.05){
+    ctx.fillStyle = '#05090f';
+    ctx.fillRect(0, 0, W, H);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = 'rgba(150,210,255,.9)';
+    ctx.font = 'bold 22px system-ui, "Microsoft YaHei", sans-serif';
+    ctx.fillText('请把手机横过来', W / 2, H / 2 - 14);
+    ctx.font = '14px system-ui, "Microsoft YaHei", sans-serif';
+    ctx.fillStyle = 'rgba(150,190,230,.55)';
+    ctx.fillText('这个游戏需要横屏', W / 2, H / 2 + 20);
+    ctx.textBaseline = 'alphabetic';
+    return;
+  }
+
+  if (gameState === 'title'){ drawTitle(); return; }
+
+  ctx.fillStyle = '#0d1117';
+  ctx.fillRect(0, 0, W, H);
+
+  // 地形：始终可见，只是暗一点
+  ctx.save();
+  ctx.translate(-camX, -camY);
+  drawGrid();
+  drawWalls();
+  drawBases();
+  drawFlags();
+  ctx.restore();
+
+  // 雾层盖在地形上
+  drawFog();
+
+  // 单位画在雾上面：敌人在没视野的地方直接不画
+  ctx.save();
+  ctx.translate(-camX, -camY);
+  for (const u of units){
+    if (u.dead) continue;
+    if (u.team === ENEMY && !isVisible(u)) continue;
+    drawUnit(u);
+  }
+  drawEffects();
+  drawDrag();
+  ctx.restore();
+
+  drawFog();
+  drawMinimap();
+  drawHUD();
+  drawBroadcasts();
+  if (winner !== null) drawResult();
+}
+
+// 结算画面：难度、敌方初始升级、画像、战损、时长、夺点
+function backBtnRect(){
+  return { x: W / 2 - 120, y: H - 108, w: 240, h: 50 };
+}
+
+function toTitle(){
+  winner = null;
+  broadcasts = [];
+  gameState = 'title';
+  diffRoll = rollDifficulty(difficulty);
+}
+
+function drawResult(){
+  ctx.fillStyle = 'rgba(6,10,14,.86)';
+  ctx.fillRect(0, 0, W, H);
+
+  const win = winner === PLAYER;
+  const cx = W / 2;
+
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'alphabetic';
+
+  ctx.font = 'bold 52px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillStyle = win ? '#7dffb8' : '#ff5b5b';
+  ctx.shadowColor = win ? 'rgba(125,255,184,.5)' : 'rgba(255,91,91,.5)';
+  ctx.shadowBlur = 24;
+  ctx.fillText(win ? '胜利' : '失败', cx, H * 0.16);
+  ctx.shadowBlur = 0;
+
+  ctx.font = '15px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillStyle = 'rgba(255,255,255,.62)';
+  ctx.fillText(win ? '切尔诺伯格移动城市已摧毁' : '龙门移动城市已摧毁', cx, H * 0.21);
+
+  // 立绘
+  const even = difficulty - (difficulty % 2);
+  const img = DIFF_IMGS[even];
+  const iw = Math.min(W * 0.20, 220);
+  const ih = iw * 1.25;
+  const ix = cx - iw - 40;
+  const iy = H * 0.30;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(ix, iy, iw, ih);
+  ctx.clip();
+  if (img && img.complete && img.naturalWidth){
+    const sc = Math.max(iw / img.width, ih / img.height);
+    const dw = img.width * sc;
+    const dh = img.height * sc * 0.94;   // 裁掉底部，盖住右下角的水印
+    ctx.drawImage(img, 0, 0, img.width, img.height * 0.94,
+                  ix + (iw - dw) / 2, iy + (ih - dh) / 2, dw, dh);
+  }
+  ctx.fillStyle = 'rgba(16,54,42,.42)';
+  ctx.fillRect(ix, iy, iw, ih);
+  ctx.fillStyle = 'rgba(0,0,0,.12)';
+  for (let y = iy; y < iy + ih; y += 4) ctx.fillRect(ix, y, iw, 2);
+  ctx.restore();
+  ctx.strokeStyle = 'rgba(120,255,180,.32)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(ix, iy, iw, ih);
+
+  // 名字（同首页的叠字效果）
+  const t = Math.max(0, Math.min(1, (difficulty - 4) / 8));
+  ctx.font = 'bold 22px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillStyle = '#e8fff0';
+  ctx.globalAlpha = 1 - t;
+  ctx.fillText('塔露拉', ix + iw / 2, iy + ih + 28);
+  ctx.globalAlpha = t;
+  ctx.fillText('塔露夯', ix + iw / 2, iy + ih + 28);
+  ctx.globalAlpha = 1;
+
+  // 右侧数据
+  const total = UPGRADE_KEYS.reduce((s, k) => s + (diffRoll[k] || 0), 0);
+  const mm = Math.floor(gameTime / 60);
+  const ss = Math.floor(gameTime % 60);
+  const dur = mm + ':' + String(ss).padStart(2, '0');
+
+  const rows = [
+    ['难度档位', 'N' + difficulty + ' / N' + DIFF_MAX],
+    ['战斗时长', dur],
+    ['敌方兵力消耗', String(stats.eLost)],
+    ['我方兵力消耗', String(stats.pLost)],
+    ['夺点次数', '我方 ' + stats.pCap + ' / 敌方 ' + stats.eCap]
+  ];
+
+  const lx = cx + 40;
+  const lw = Math.min(W * 0.42, 460);
+  const rowH = 34;
+  const ry = H * 0.30;
+
+  ctx.textAlign = 'left';
+  for (let i = 0; i < rows.length; i++){
+    const y = ry + i * rowH;
+    ctx.fillStyle = i % 2 === 0 ? 'rgba(255,255,255,.04)' : 'rgba(255,255,255,.02)';
+    ctx.fillRect(lx, y, lw, rowH - 5);
+
+    ctx.font = '13px system-ui, "Microsoft YaHei", sans-serif';
+    ctx.fillStyle = 'rgba(160,200,230,.75)';
+    ctx.fillText(rows[i][0], lx + 14, y + 20);
+
+    ctx.textAlign = 'right';
+    ctx.font = 'bold 15px ui-monospace, Consolas, monospace';
+    ctx.fillStyle = '#e8fff0';
+    ctx.fillText(rows[i][1], lx + lw - 14, y + 20);
+    ctx.textAlign = 'left';
+  }
+
+  // 敌方初始升级：拆开一项一项看
+  const iy2 = ry + rows.length * rowH + 14;
+  ctx.font = '12px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillStyle = 'rgba(160,200,230,.7)';
+  ctx.fillText('敌方初始升级（共 ' + total + ' 点）', lx, iy2 + 12);
+
+  const cgap = 6;
+  const cw = (lw - cgap * (UPGRADE_KEYS.length - 1)) / UPGRADE_KEYS.length;
+  const cy = iy2 + 22;
+  for (let i = 0; i < UPGRADE_KEYS.length; i++){
+    const k = UPGRADE_KEYS[i];
+    const bx = lx + i * (cw + cgap);
+    const lvl = diffRoll[k] || 0;
+    ctx.fillStyle = 'rgba(0,10,8,.55)';
+    ctx.fillRect(bx, cy, cw, 46);
+    ctx.strokeStyle = lvl > 0 ? 'rgba(120,255,180,.35)' : 'rgba(120,160,200,.12)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(bx, cy, cw, 46);
+
+    ctx.textAlign = 'center';
+    ctx.font = '10px system-ui, "Microsoft YaHei", sans-serif';
+    ctx.fillStyle = 'rgba(150,220,180,.8)';
+    ctx.fillText(UPGRADE_NAMES[i], bx + cw / 2, cy + 15);
+
+    ctx.font = 'bold 17px ui-monospace, Consolas, monospace';
+    ctx.fillStyle = lvl > 0 ? '#e8fff0' : 'rgba(160,190,220,.35)';
+    ctx.fillText(lvl, bx + cw / 2, cy + 34);
+    ctx.textAlign = 'left';
+  }
+
+  // 我方结算时各项点数
+  const myY = cy + 62;
+  ctx.font = '12px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillStyle = 'rgba(120,180,255,.75)';
+  ctx.fillText('我方结算时升级', lx, myY);
+
+  const myCy = myY + 10;
+  for (let i = 0; i < UPGRADE_KEYS.length; i++){
+    const k = UPGRADE_KEYS[i];
+    const bx = lx + i * (cw + cgap);
+    const lvl = upgrades[PLAYER][k] || 0;
+    ctx.fillStyle = 'rgba(4,14,26,.6)';
+    ctx.fillRect(bx, myCy, cw, 42);
+    ctx.strokeStyle = lvl > 0 ? 'rgba(120,190,255,.4)' : 'rgba(120,160,200,.12)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(bx, myCy, cw, 42);
+
+    ctx.textAlign = 'center';
+    ctx.font = '10px system-ui, "Microsoft YaHei", sans-serif';
+    ctx.fillStyle = 'rgba(150,200,240,.85)';
+    ctx.fillText(UPGRADE_NAMES[i], bx + cw / 2, myCy + 14);
+
+    ctx.font = 'bold 16px ui-monospace, Consolas, monospace';
+    ctx.fillStyle = lvl > 0 ? '#dcefff' : 'rgba(160,190,220,.35)';
+    ctx.fillText(lvl, bx + cw / 2, myCy + 32);
+    ctx.textAlign = 'left';
+  }
+
+  // 返回按钮
+  const b = backBtnRect();
+  const bhover = mouseX >= b.x && mouseX <= b.x + b.w && mouseY >= b.y && mouseY <= b.y + b.h;
+  ctx.beginPath();
+  ctx.roundRect(b.x, b.y, b.w, b.h, 6);
+  ctx.fillStyle = bhover ? 'rgba(42,88,130,.95)' : 'rgba(22,40,60,.9)';
+  ctx.fill();
+  ctx.strokeStyle = bhover ? 'rgba(150,220,255,.95)' : 'rgba(110,180,230,.6)';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = bhover ? '#ffffff' : '#cfe9ff';
+  ctx.font = 'bold 17px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillText('返回主菜单', b.x + b.w / 2, b.y + 32);
+}
+
+// ---------------- 输入 ----------------
+function screenPos(e){
+  const r = cvs.getBoundingClientRect();
+  return { x: e.clientX - r.left, y: e.clientY - r.top };
+}
+
+function toWorld(p){
+  return { x: p.x + camX, y: p.y + camY };
+}
+
+function minimapJump(sx, sy){
+  const r = mmRect();
+  camX = (sx - r.x) / r.w * WORLD_W - W / 2;
+  camY = (sy - r.y) / r.h * WORLD_H - H / 2;
+  clampCam();
+}
+
+cvs.addEventListener('contextmenu', e => e.preventDefault());
+
+cvs.addEventListener('mousedown', e => {
+  const sp = screenPos(e);
+  mouse = sp;
+
+  // 标题页：开始按钮 / 难度滑块
+  if (gameState === 'title'){
+    const b = startBtnRect();
+    if (sp.x >= b.x && sp.x <= b.x + b.w && sp.y >= b.y && sp.y <= b.y + b.h){
+      startGame();
+      return;
+    }
+    const sl = sliderRect();
+    if (sp.y >= sl.y - 16 && sp.y <= sl.y + 16 && sp.x >= sl.x - 12 && sp.x <= sl.x + sl.w + 12){
+      diffDragging = true;
+      setDifficulty((sp.x - sl.x) / sl.w * DIFF_MAX);
+      return;
+    }
+    return;
+  }
+
+  // 结算页：只认返回按钮
+  if (winner !== null){
+    const b = backBtnRect();
+    if (sp.x >= b.x && sp.x <= b.x + b.w && sp.y >= b.y && sp.y <= b.y + b.h){
+      toTitle();
+    }
+    return;
+  }
+
+  // 底部升级面板：点按钮也能用
+  const panelY = H - 128;
+  if (sp.y >= panelY && sp.y <= panelY + 46 && sp.x >= 16){
+    const idx = Math.floor((sp.x - 16) / 88);
+    const inBtn = (sp.x - 16) - idx * 88 <= 82;
+    if (inBtn){
+      if (idx >= 0 && idx < UPGRADE_KEYS.length){ tryUpgrade(idx); return; }
+      if (idx === UPGRADE_KEYS.length){ tryBuildTower(); return; }
+    }
+  }
+
+  const r = mmRect();
+  if (e.button === 0 && sp.x >= r.x && sp.x <= r.x + r.w && sp.y >= r.y && sp.y <= r.y + r.h){
+    minimapJump(sp.x, sp.y);
+    return;
+  }
+
+  const m = toWorld(sp);
+
+  if (e.button === 2){
+    // 框选里包含基地车：它也跟着挪
+    const myBaseTowers = units.filter(u => u.selected && u.team === PLAYER && u.isBaseTower && !u.dead);
+    for (const t of myBaseTowers) t.moveTo = { x: m.x, y: m.y };
+
+    const sel = selectedPlayerUnits();
+    if (!sel.length) return;
+    const target = units.find(u =>
+      u.team === ENEMY && !u.dead &&
+      Math.hypot(u.x - m.x, u.y - m.y) < u.r + 10
+    );
+    if (target){
+      sel.forEach(u => { u.target = target; u.moveTo = null; u.mode = 'attack'; });
+    } else {
+      orderMove(sel, m.x, m.y);
+    }
+    return;
+  }
+
+  if (e.button !== 0) return;
+
+  if (attackPending){
+    const sel = selectedPlayerUnits();
+    if (sel.length) orderAttackMove(sel, m.x, m.y);
+    attackPending = false;
+    return;
+  }
+
+  drag = { x0: m.x, y0: m.y, x1: m.x, y1: m.y };
+});
+
+window.addEventListener('mousemove', e => {
+  const sp = screenPos(e);
+  mouse = sp;
+  mouseX = sp.x;
+  mouseY = sp.y;
+  if (diffDragging && gameState === 'title'){
+    const sl = sliderRect();
+    setDifficulty((sp.x - sl.x) / sl.w * DIFF_MAX);
+  }
+  if (drag){
+    const m = toWorld(sp);
+    drag.x1 = m.x;
+    drag.y1 = m.y;
+  }
+});
+
+window.addEventListener('mouseup', e => {
+  diffDragging = false;
+  if (e.button !== 0 || !drag) return;
+  const m = toWorld(screenPos(e));
+  drag.x1 = m.x; drag.y1 = m.y;
+
+  const w = Math.abs(drag.x1 - drag.x0);
+  const h = Math.abs(drag.y1 - drag.y0);
+
+  if (w > 8 || h > 8){
+    const left = Math.min(drag.x0, drag.x1);
+    const right = Math.max(drag.x0, drag.x1);
+    const top = Math.min(drag.y0, drag.y1);
+    const bottom = Math.max(drag.y0, drag.y1);
+    units.forEach(u => { u.selected = false; });
+    units.forEach(u => {
+      if (u.team !== PLAYER || u.dead) return;
+      if (u.isTower && !u.isBaseTower) return; // 框选能选到基地车，野外塔不算
+      if (u.x >= left && u.x <= right && u.y >= top && u.y <= bottom) u.selected = true;
+    });
+  } else {
+    let hit = null, bd = Infinity;
+    for (const u of units){
+      if (u.dead) continue;
+      const d = Math.hypot(u.x - m.x, u.y - m.y);
+      if (d < u.r + 6 && d < bd){ bd = d; hit = u; }
+    }
+    units.forEach(u => { u.selected = false; });
+    if (hit) hit.selected = true;
+  }
+
+  drag = null;
+});
+
+window.addEventListener('keydown', e => {
+  const k = e.key.toLowerCase();
+  if (k === 'a'){
+    attackPending = true;
+    e.preventDefault();
+  } else if (k === 'escape'){
+    attackPending = false;
+  } else if (k === ' '){
+    e.preventDefault();
+    units.forEach(u => { u.selected = u.team === PLAYER && !u.dead && !u.isTower; });
+  } else if (k === 'r'){
+    if (winner !== null){
+      // 结算后回主菜单，能重新选难度
+      winner = null;
+      broadcasts = [];
+      gameState = 'title';
+      diffRoll = rollDifficulty(difficulty);
+    } else {
+      restart();
+    }
+  } else if (k === '6'){
+    tryBuildTower();
+  } else if (k === 'g'){
+    autoPlay = !autoPlay;
+  } else if (k === 'm'){
+    sfxOn = !sfxOn;
+    if (sfxOn) sfxClick();
+  } else if (k === 'y'){
+    // 手动导出战报：铺在屏幕上，复制给人看
+    if (replay) showReplayText();
+  } else if (k >= '1' && k <= '5'){
+    tryUpgrade(parseInt(k, 10) - 1);
+  }
+});
+
+// ---------------- 模拟器（无渲染批量跑，用来调 AI 参数） ----------------
+function simulateMatch(maxFrames){
+  restart();
+  autoPlay = true;
+  let f = 0;
+  while (winner === null && f < maxFrames){
+    update(1 / 60);
+    f++;
+  }
+  return winner;
+}
+
+function runSim(count, maxFrames){
+  const res = { PLAYER: 0, ENEMY: 0, DRAW: 0 };
+  for (let i = 0; i < count; i++){
+    const w = simulateMatch(maxFrames);
+    if (w === PLAYER) res.PLAYER++;
+    else if (w === ENEMY) res.ENEMY++;
+    else res.DRAW++;
+  }
+  autoPlay = false;
+  restart();
+  return res;
+}
+
+// ---------------- 启动 ----------------
+resize();
+
+let last = performance.now();
+function loop(now){
+  let dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+  if (!booted) resize();
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+diffRoll = rollDifficulty(difficulty);
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
