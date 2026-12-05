@@ -257,7 +257,7 @@ let intelTimer = 0;           // 局势检查间隔
 let lastIntel = '';           // 上一次播报的类型
 let lastIntelAt = -99;        // 上一次播报的时间
 const TITLE = { name: '魏彦吾模拟器' };
-const GAME_VERSION = 'v5.6';
+const GAME_VERSION = 'v5.7';
 const FLAG_SPAWN_TIME = 15;   // 旗帜每 15 秒产一个单位
 const CAPTURE_SPEED = 30;     // 每秒占领进度
 const FLAG_COUNT = 10;        // 旗帜数量
@@ -3180,7 +3180,7 @@ function drawLobby(){
   }
 
   // ---- 开始作战 ----
-  if (net.linked){
+  if (net.conn && net.conn.open){
     const sr = lobbyStartRect();
     const shv = mouseX >= sr.x && mouseX <= sr.x + sr.w && mouseY >= sr.y && mouseY <= sr.y + sr.h;
     ctx.beginPath();
@@ -3241,10 +3241,15 @@ function lobbyTap(sp){
   }
   lobbyFocus = false; lobbyTargetFocus = false;
   // 开始作战
-  if (net.linked){
+  if (net.conn && net.conn.open){
     const sr = lobbyStartRect();
     if (sp.x >= sr.x && sp.x <= sr.x + sr.w && sp.y >= sr.y && sp.y <= sr.y + sr.h){
-      startGame();
+      try {
+        startGame();
+      } catch (err){
+        net.error = '开局失败：' + (err && err.message ? err.message : err);
+        console.error(err);
+      }
       return;
     }
   }
