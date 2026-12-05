@@ -19,6 +19,7 @@
 </head>
 <body>
 <canvas id="game"></canvas>
+<script src="peerjs.min.js"></script>
 <script>
 'use strict';
 
@@ -239,6 +240,12 @@ let net = {
   name: '',
   peerName: '',
   rooms: [],
+  target: '',
+  peer: null,
+  conn: null,
+  linked: false,
+  myId: '',
+  latency: null,
   error: ''
 };
 net.name = (function(){ try { return localStorage.getItem('wyw_name') || ''; } catch(e){ return ''; } })();
@@ -247,7 +254,7 @@ let intelTimer = 0;           // 局势检查间隔
 let lastIntel = '';           // 上一次播报的类型
 let lastIntelAt = -99;        // 上一次播报的时间
 const TITLE = { name: '魏彦吾模拟器' };
-const GAME_VERSION = 'v4.2';
+const GAME_VERSION = 'v5.0';
 const FLAG_SPAWN_TIME = 15;   // 旗帜每 15 秒产一个单位
 const CAPTURE_SPEED = 30;     // 每秒占领进度
 const FLAG_COUNT = 10;        // 旗帜数量
@@ -3021,41 +3028,39 @@ function drawResult(){
   ctx.restore();
 }
 
-// ---------------- 联机大厅 ----------------
+// ---------------- 联机大厅（PeerJS 点对点） ----------------
+let lobbyFocus = false;
+let lobbyTargetFocus = false;
+
 function lobbyNameRect(){
   const compact = H < 560;
-  return { x: W * 0.05, y: H * (compact ? 0.28 : 0.30), w: Math.min(W * 0.30, 300), h: compact ? 38 : 44 };
+  const w = Math.min(W * 0.34, 340);
+  return { x: W * 0.06, y: H * (compact ? 0.26 : 0.28), w, h: compact ? 38 : 44 };
+}
+
+function lobbyTargetRect(){
+  const r = lobbyNameRect();
+  return { x: r.x, y: r.y + r.h + (H < 560 ? 46 : 60), w: r.w, h: r.h };
+}
+
+function lobbyJoinRect(){
+  const r = lobbyTargetRect();
+  return { x: r.x + r.w + 10, y: r.y, w: 92, h: r.h };
 }
 
 function lobbyBackRect(){
   return { x: 16, y: H - (H < 560 ? 46 : 60), w: 110, h: 38 };
 }
 
-function lobbySlotRects(){
-  // 房间格子：一行一个房间，两个座位；没房间时给个空房让人点进去开
-  const compact = H < 560;
-  const x0 = W * 0.46;
-  const w = W * 0.48;
-  const slotW = (w - 10) / 2;
-  const rowH = compact ? 52 : 64;
-  const y0 = H * (compact ? 0.24 : 0.26);
-  const list = net.rooms.length ? net.rooms : [{ id: '', seats: [null, null], isNew: true }];
-  const out = [];
-  for (let i = 0; i < list.length && i < 4; i++){
-    const y = y0 + i * (rowH + 10);
-    out.push({
-      room: list[i],
-      a: { x: x0, y, w: slotW, h: rowH },
-      b: { x: x0 + slotW + 10, y, w: slotW, h: rowH }
-    });
-  }
-  return out;
+// 我的房间号显示区
+function lobbyMyIdRect(){
+  const r = lobbyTargetRect();
+  return { x: r.x, y: r.y + r.h + 34, w: r.w, h: 46 };
 }
 
 function drawLobby(){
   const compact = H < 560;
 
-  // 背景
   ctx.fillStyle = '#05090f';
   ctx.fillRect(0, 0, W, H);
   ctx.strokeStyle = 'rgba(80,140,200,.04)';
@@ -3071,152 +3076,243 @@ function drawLobby(){
   ctx.shadowColor = 'rgba(120,200,255,.45)';
   ctx.shadowBlur = 18;
   ctx.fillStyle = '#eaf4ff';
-  ctx.font = 'bold ' + (compact ? 24 : 34) + 'px system-ui, "Microsoft YaHei", sans-serif';
-  ctx.fillText('等等我有个朋友', W / 2, H * (compact ? 0.16 : 0.15));
+  ctx.font = 'bold ' + (compact ? 22 : 32) + 'px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillText('等等我有个朋友', W / 2, H * (compact ? 0.14 : 0.14));
   ctx.shadowBlur = 0;
 
-  // ---- 左：呼号 ----
+  // ---- 呼号 ----
   const nr = lobbyNameRect();
   ctx.textAlign = 'left';
   ctx.fillStyle = 'rgba(150,200,240,.8)';
-  ctx.font = (compact ? 12 : 14) + 'px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.font = (compact ? 11 : 13) + 'px system-ui, "Microsoft YaHei", sans-serif';
   ctx.fillText('你的呼号', nr.x, nr.y - 8);
 
   ctx.fillStyle = 'rgba(10,20,32,.85)';
-  ctx.beginPath();
-  ctx.roundRect(nr.x, nr.y, nr.w, nr.h, 5);
-  ctx.fill();
-  ctx.strokeStyle = 'rgba(120,180,230,.4)';
-  ctx.lineWidth = 1;
-  ctx.stroke();
-
+  ctx.beginPath(); ctx.roundRect(nr.x, nr.y, nr.w, nr.h, 5); ctx.fill();
+  ctx.strokeStyle = lobbyFocus ? 'rgba(150,220,255,.9)' : 'rgba(120,180,230,.35)';
+  ctx.lineWidth = 1; ctx.stroke();
   ctx.fillStyle = '#dcefff';
-  ctx.font = (compact ? 15 : 18) + 'px system-ui, "Microsoft YaHei", sans-serif';
-  ctx.fillText(net.name || '（点这里输入）', nr.x + 12, nr.y + nr.h / 2 + 6);
+  ctx.font = (compact ? 14 : 17) + 'px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillText(net.name || '（点一下输入）', nr.x + 12, nr.y + nr.h / 2 + 6);
 
-  // ---- 左下：说明 ----
-  const tips = [
-    '【联机功能还没做完，这一版只能测房间】',
-    '· 两台设备连同一个 WiFi',
-    '· 一台电脑双击「启动联机」',
-    '· 打开控制台里的局域网地址',
-    '· 两边都点空位入座',
-    '· 两个座位坐满自动开打'
-  ];
-  ctx.fillStyle = 'rgba(140,180,220,.55)';
+  // ---- 对方房间号 ----
+  const tr = lobbyTargetRect();
+  ctx.fillStyle = 'rgba(150,200,240,.8)';
   ctx.font = (compact ? 11 : 13) + 'px system-ui, "Microsoft YaHei", sans-serif';
-  const ty0 = H * (compact ? 0.52 : 0.55);
-  tips.forEach((t, i) => ctx.fillText(t, nr.x, ty0 + i * (compact ? 18 : 22)));
+  ctx.fillText('对方的房间号', tr.x, tr.y - 8);
 
-  // ---- 右：房间列表 ----
-  const slots = lobbySlotRects();
-  if (!slots.length){
-    ctx.textAlign = 'left';
-    ctx.fillStyle = 'rgba(140,180,220,.5)';
-    ctx.font = (compact ? 12 : 14) + 'px system-ui, "Microsoft YaHei", sans-serif';
-    ctx.fillText(net.connected ? '还没有房间，点下面创建一个' : '正在连接服务器…', W * 0.46, H * 0.42);
+  ctx.fillStyle = 'rgba(10,20,32,.85)';
+  ctx.beginPath(); ctx.roundRect(tr.x, tr.y, tr.w, tr.h, 5); ctx.fill();
+  ctx.strokeStyle = lobbyTargetFocus ? 'rgba(150,220,255,.9)' : 'rgba(120,180,230,.35)';
+  ctx.lineWidth = 1; ctx.stroke();
+  ctx.fillStyle = net.target ? '#dcefff' : 'rgba(140,180,220,.35)';
+  ctx.font = (compact ? 14 : 17) + 'px ui-monospace, Consolas, monospace';
+  ctx.fillText(net.target || 'wywxxxx', tr.x + 12, tr.y + tr.h / 2 + 6);
+
+  // 连接按钮
+  const jr = lobbyJoinRect();
+  const jhv = mouseX >= jr.x && mouseX <= jr.x + jr.w && mouseY >= jr.y && mouseY <= jr.y + jr.h;
+  ctx.beginPath(); ctx.roundRect(jr.x, jr.y, jr.w, jr.h, 5);
+  ctx.fillStyle = net.linked ? 'rgba(30,70,52,.9)' : (jhv ? 'rgba(42,88,130,.95)' : 'rgba(22,40,60,.9)');
+  ctx.fill();
+  ctx.strokeStyle = net.linked ? 'rgba(125,255,184,.5)' : 'rgba(110,180,230,.5)';
+  ctx.lineWidth = 1; ctx.stroke();
+  ctx.textAlign = 'center';
+  ctx.fillStyle = net.linked ? '#8dffc0' : '#cfe9ff';
+  ctx.font = (compact ? 13 : 15) + 'px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillText(net.linked ? '已连接' : '连接', jr.x + jr.w / 2, jr.y + jr.h / 2 + 5);
+
+  // ---- 我的房间号 ----
+  const mr = lobbyMyIdRect();
+  ctx.textAlign = 'left';
+  ctx.fillStyle = 'rgba(150,200,240,.8)';
+  ctx.font = (compact ? 11 : 13) + 'px system-ui, "Microsoft YaHei", sans-serif';
+  ctx.fillText('你的房间号（念给对方）', mr.x, mr.y - 8);
+
+  ctx.fillStyle = 'rgba(12,26,20,.85)';
+  ctx.beginPath(); ctx.roundRect(mr.x, mr.y, mr.w, mr.h, 5); ctx.fill();
+  ctx.strokeStyle = 'rgba(125,255,184,.4)';
+  ctx.lineWidth = 1; ctx.stroke();
+
+  ctx.textAlign = 'center';
+  if (net.myId){
+    ctx.fillStyle = '#8dffc0';
+    ctx.font = 'bold ' + (compact ? 20 : 24) + 'px ui-monospace, Consolas, monospace';
+    ctx.fillText(net.myId, mr.x + mr.w / 2, mr.y + mr.h / 2 + 8);
+  } else {
+    ctx.fillStyle = 'rgba(140,180,220,.4)';
+    ctx.font = (compact ? 13 : 15) + 'px system-ui, "Microsoft YaHei", sans-serif';
+    ctx.fillText(net.error || '正在连服务器…', mr.x + mr.w / 2, mr.y + mr.h / 2 + 5);
   }
 
-  for (const s of slots){
-    const room = s.room;
-    [['A', s.a, 0], ['B', s.b, 1]].forEach(([tag, rect, seat]) => {
-      const taken = room.seats[seat];
-      const hv = mouseX >= rect.x && mouseX <= rect.x + rect.w && mouseY >= rect.y && mouseY <= rect.y + rect.h;
-      ctx.beginPath();
-      ctx.roundRect(rect.x, rect.y, rect.w, rect.h, 6);
-      ctx.fillStyle = taken ? 'rgba(30,60,48,.9)' : (hv ? 'rgba(42,88,130,.9)' : 'rgba(14,24,36,.85)');
-      ctx.fill();
-      ctx.strokeStyle = taken ? 'rgba(125,255,184,.5)' : (hv ? 'rgba(150,220,255,.9)' : 'rgba(110,150,190,.3)');
-      ctx.lineWidth = 1.2;
-      ctx.stroke();
-
-      ctx.textAlign = 'center';
-      ctx.fillStyle = taken ? '#8dffc0' : 'rgba(150,190,230,.55)';
-      ctx.font = (compact ? 13 : 15) + 'px system-ui, "Microsoft YaHei", sans-serif';
-      ctx.fillText(taken || '空位', rect.x + rect.w / 2, rect.y + rect.h / 2 + 5);
-
-      if (taken){
-        ctx.font = (compact ? 9 : 10) + 'px ui-monospace, Consolas, monospace';
-        ctx.fillStyle = 'rgba(120,255,184,.55)';
-        ctx.fillText(room.id, rect.x + rect.w / 2, rect.y + (compact ? 12 : 14));
-      }
-    });
-
-    // 房间号
-    ctx.textAlign = 'right';
-    ctx.font = (compact ? 11 : 12) + 'px ui-monospace, Consolas, monospace';
-    ctx.fillStyle = 'rgba(120,255,184,.7)';
-    ctx.fillText('房间 ' + room.id, s.b.x + s.b.w, s.b.y - 6);
+  // ---- 状态 ----
+  ctx.textAlign = 'left';
+  ctx.font = (compact ? 12 : 14) + 'px system-ui, "Microsoft YaHei", sans-serif';
+  if (net.linked){
+    ctx.fillStyle = 'rgba(125,255,184,.9)';
+    ctx.fillText('已连上对手' + (net.latency !== null ? '  ·  延迟 ' + net.latency + 'ms' : ''), mr.x, mr.y + mr.h + 24);
+  } else if (net.error){
+    ctx.fillStyle = 'rgba(255,140,120,.85)';
+    ctx.fillText(net.error, mr.x, mr.y + mr.h + 24);
   }
+
+  // ---- 说明 ----
+  const tips = [
+    '· 双方都点「协同指挥」，各自会拿到一个房间号',
+    '· 把你这串号念给对方，让他填进「对方的房间号」',
+    '· 填好点「连接」，两边都会显示「已连接」',
+    '· WiFi 下能连，手机流量大概率连不上'
+  ];
+  ctx.fillStyle = 'rgba(140,180,220,.5)';
+  ctx.font = (compact ? 10 : 12) + 'px system-ui, "Microsoft YaHei", sans-serif';
+  const ty = H - (compact ? 100 : 120);
+  tips.forEach((t, i) => ctx.fillText(t, nr.x, ty + i * (compact ? 16 : 20)));
 
   // ---- 返回 ----
   const br = lobbyBackRect();
   const bhv = mouseX >= br.x && mouseX <= br.x + br.w && mouseY >= br.y && mouseY <= br.y + br.h;
-  ctx.beginPath();
-  ctx.roundRect(br.x, br.y, br.w, br.h, 5);
+  ctx.beginPath(); ctx.roundRect(br.x, br.y, br.w, br.h, 5);
   ctx.fillStyle = bhv ? 'rgba(42,88,130,.9)' : 'rgba(18,28,40,.85)';
   ctx.fill();
   ctx.strokeStyle = 'rgba(110,160,210,.4)';
-  ctx.lineWidth = 1;
-  ctx.stroke();
+  ctx.lineWidth = 1; ctx.stroke();
   ctx.textAlign = 'center';
   ctx.fillStyle = '#cfe9ff';
   ctx.font = (compact ? 13 : 15) + 'px system-ui, "Microsoft YaHei", sans-serif';
   ctx.fillText('返回', br.x + br.w / 2, br.y + br.h / 2 + 5);
+}
 
-  // 房间码提示（联机时）
-  if (net.room){
-    ctx.textAlign = 'right';
-    ctx.fillStyle = 'rgba(125,255,184,.8)';
-    ctx.font = (compact ? 12 : 14) + 'px system-ui, "Microsoft YaHei", sans-serif';
-    ctx.fillText('房间 ' + net.room + (net.peerName ? '  ·  对手：' + net.peerName : '  ·  等待另一位…'), W - 16, H - 16);
+function lobbyTap(sp){
+  // 返回
+  const br = lobbyBackRect();
+  if (sp.x >= br.x && sp.x <= br.x + br.w && sp.y >= br.y && sp.y <= br.y + br.h){
+    backToTitle();
+    return;
   }
-
-  if (net.error){
-    ctx.textAlign = 'left';
-    ctx.fillStyle = 'rgba(255,120,120,.8)';
-    ctx.font = (compact ? 11 : 13) + 'px system-ui, "Microsoft YaHei", sans-serif';
-    ctx.fillText(net.error, nr.x, H - 30);
+  // 呼号
+  const nr = lobbyNameRect();
+  if (sp.x >= nr.x && sp.x <= nr.x + nr.w && sp.y >= nr.y && sp.y <= nr.y + nr.h){
+    lobbyFocus = true; lobbyTargetFocus = false; return;
+  }
+  // 对方房间号
+  const tr = lobbyTargetRect();
+  if (sp.x >= tr.x && sp.x <= tr.x + tr.w && sp.y >= tr.y && sp.y <= tr.y + tr.h){
+    lobbyTargetFocus = true; lobbyFocus = false; return;
+  }
+  lobbyFocus = false; lobbyTargetFocus = false;
+  // 连接
+  const jr = lobbyJoinRect();
+  if (sp.x >= jr.x && sp.x <= jr.x + jr.w && sp.y >= jr.y && sp.y <= jr.y + jr.h){
+    if (net.linked) netDisconnect();
+    else netJoin(net.target);
+    return;
   }
 }
 
-// ---------------- 网络 ----------------
+function enterLobby(){
+  lockLandscape();
+  gameState = 'lobby';
+  netConnect();
+}
+
+function backToTitle(){
+  netDisconnect();
+  gameState = 'title';
+}
+// ---------------- 网络：PeerJS 点对点 ----------------
 function netConnect(){
-  if (net.ws) return;
-  if (location.protocol === 'file:'){
-    net.error = '要用 http 地址打开才能联机（双击「启动联机.bat」）';
+  if (net.peer || net.connected) return;
+  if (typeof Peer === 'undefined'){
+    net.error = 'PeerJS 没加载上';
     return;
   }
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  let ws;
-  try {
-    ws = new WebSocket(proto + '://' + location.host + '/');
-  } catch (e){
-    net.error = '连接失败：' + e.message;
-    return;
-  }
-  net.ws = ws;
-  ws.onopen = () => {
+  // 自定义短 ID，好念好输
+  const code = 'wyw' + Math.random().toString(36).slice(2, 6).toLowerCase();
+  net.myId = code;
+  const p = new Peer(code, { debug: 0 });
+  net.peer = p;
+
+  p.on('open', (id) => {
     net.connected = true;
     net.error = '';
-    ws.send(JSON.stringify({ t: 'hello', name: net.name || '无名' }));
-  };
-  ws.onclose = () => {
-    net.connected = false;
-    net.ws = null;
-    net.error = '和服务器断开了';
-  };
-  ws.onerror = () => { net.error = '连不上服务器'; };
-  ws.onmessage = (ev) => {
-    let m;
-    try { m = JSON.parse(ev.data); } catch (e){ return; }
-    if (m.t === 'rooms') net.rooms = m.rooms || [];
-    else if (m.t === 'seat'){ net.seat = m.seat; net.room = m.room; }
-    else if (m.t === 'peerSat'){ /* 对方入座 */ }
-    else if (m.t === 'peerLeft'){ net.peerName = ''; }
-    else if (m.t === 'peerSat'){ net.peerName = m.name || ''; }
-    else if (m.t === 'start'){ net.seat = m.seat; net.peerName = (m.names && m.names[1 - m.seat]) || ''; net.started = true; }
-  };
+    net.myId = id;
+  });
+
+  p.on('connection', (conn) => {
+    // 对方连进来
+    setupConn(conn);
+  });
+
+  p.on('error', (err) => {
+    const t = err && err.type ? err.type : '';
+    if (t === 'unavailable-id'){
+      // 撞名了，换个号重来
+      net.error = '房间号撞了，正在换…';
+      try { p.destroy(); } catch (e){}
+      net.peer = null;
+      net.connected = false;
+      setTimeout(netConnect, 200);
+      return;
+    }
+    net.error = t || (err && err.message) || '连接出错';
+  });
+}
+
+function setupConn(conn){
+  net.conn = conn;
+  conn.on('open', () => {
+    net.linked = true;
+    net.peerName = '已连接';
+    net.error = '';
+    net.latency = null;
+    // 测延迟
+    net.pingTimer = setInterval(() => {
+      if (net.conn && net.conn.open) net.conn.send({ t: 'ping', ts: Date.now() });
+    }, 1500);
+    net.conn.send({ t: 'ping', ts: Date.now() });
+  });
+  conn.on('data', (msg) => {
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.t === 'ping'){ try { conn.send({ t: 'pong', ts: msg.ts }); } catch (e){} return; }
+    if (msg.t === 'pong'){ net.latency = Date.now() - msg.ts; return; }
+    if (msg.t === 'hello'){ net.peerName = msg.name || '对手'; return; }
+    if (net.onData) net.onData(msg);
+  });
+  conn.on('close', () => {
+    net.linked = false;
+    net.peerName = '';
+    if (net.pingTimer){ clearInterval(net.pingTimer); net.pingTimer = null; }
+  });
+  conn.on('error', () => {
+    net.linked = false;
+  });
+}
+
+function netJoin(targetId){
+  if (!net.peer || !net.connected){ net.error = '还没准备好，等一下'; return; }
+  const id = String(targetId || '').trim().toLowerCase();
+  if (!id){ net.error = '先填对方房间号'; return; }
+  if (id === net.myId){ net.error = '那是你自己的号'; return; }
+  net.error = '正在连接…';
+  const conn = net.peer.connect(id, { reliable: true });
+  setupConn(conn);
+  setTimeout(() => {
+    if (!net.linked && !net.error.includes('失败')) net.error = '连不上，检查对方房间号';
+  }, 12000);
+}
+
+function netDisconnect(){
+  if (net.pingTimer){ clearInterval(net.pingTimer); net.pingTimer = null; }
+  if (net.conn){ try { net.conn.close(); } catch (e){} }
+  if (net.peer){ try { net.peer.destroy(); } catch (e){} }
+  net.conn = null;
+  net.peer = null;
+  net.connected = false;
+  net.linked = false;
+  net.myId = '';
+  net.peerName = '';
+  net.latency = null;
+  net.error = '';
 }
 
 function lockLandscape(){
@@ -3343,8 +3439,6 @@ function lobbyTap(sp){
     }
   }
 }
-
-let lobbyFocus = false;
 
 function touchTap(sp){
   // 联机大厅
@@ -3728,20 +3822,23 @@ window.addEventListener('mouseup', e => {
 });
 
 window.addEventListener('keydown', e => {
-  // 联机大厅：呼号输入
+  // 联机大厅：两个输入框
   if (gameState === 'lobby'){
-    if (e.key === 'Escape'){ lobbyFocus = false; return; }
-    if (!lobbyFocus) return;
+    if (e.key === 'Escape'){ lobbyFocus = false; lobbyTargetFocus = false; return; }
+    if (!lobbyFocus && !lobbyTargetFocus) return;
+    const which = lobbyFocus ? 'name' : 'target';
+    const maxLen = lobbyFocus ? 12 : 12;
     if (e.key === 'Backspace'){
-      net.name = net.name.slice(0, -1);
-      try { localStorage.setItem('wyw_name', net.name); } catch (err){}
+      net[which] = net[which].slice(0, -1);
+      if (which === 'name') { try { localStorage.setItem('wyw_name', net.name); } catch (err){} }
       e.preventDefault();
     } else if (e.key === 'Enter'){
-      lobbyFocus = false;
-      if (net.ws) net.ws.send(JSON.stringify({ t: 'hello', name: net.name || '无名' }));
-    } else if (e.key.length === 1 && net.name.length < 12){
-      net.name += e.key;
-      try { localStorage.setItem('wyw_name', net.name); } catch (err){}
+      if (which === 'target'){ lobbyTargetFocus = false; netJoin(net.target); }
+      else lobbyFocus = false;
+      e.preventDefault();
+    } else if (e.key.length === 1 && net[which].length < maxLen){
+      net[which] += e.key;
+      if (which === 'name') { try { localStorage.setItem('wyw_name', net.name); } catch (err){} }
       e.preventDefault();
     }
     return;
