@@ -257,7 +257,7 @@ let intelTimer = 0;           // 局势检查间隔
 let lastIntel = '';           // 上一次播报的类型
 let lastIntelAt = -99;        // 上一次播报的时间
 const TITLE = { name: '魏彦吾模拟器' };
-const GAME_VERSION = 'v5.7';
+const GAME_VERSION = 'v5.9';
 const FLAG_SPAWN_TIME = 15;   // 旗帜每 15 秒产一个单位
 const CAPTURE_SPEED = 30;     // 每秒占领进度
 const FLAG_COUNT = 10;        // 旗帜数量
@@ -1888,6 +1888,7 @@ function update(dt){
   updateCamera(dt);
   updateGyroCam(dt);
   netSyncHost(dt);
+  updateFog(dt);
 
   // 客机只负责渲染，逻辑全在主机那边跑
   if (net.linked && !net.isHost) return;
@@ -2508,18 +2509,56 @@ function drawUpgradePanel(){
 
 // 这个位置在不在玩家视野里
 function isVisible(u){
-  for (const p of units){
-    if (p.team !== PLAYER || p.dead) continue;
-    const r = p.isTower ? 520 : 175;
-    const dx = p.x - u.x, dy = p.y - u.y;
-    if (dx * dx + dy * dy < r * r) return true;
-  }
-  return false;
+  if (!fogGrid) return true;
+  const cx = Math.floor(u.x / FOG_CELL);
+  const cy = Math.floor(u.y / FOG_CELL);
+  if (cx < 0 || cy < 0 || cx >= FOG_COLS || cy >= FOG_ROWS) return false;
+  return fogGrid[cy * FOG_COLS + cx] === 1;
 }
 
-// 战争迷雾：暂时停用，先把渲染性能测清楚，之后重写
+// 战争迷雾（简易版）：世界切成格子，每半秒算一次可见性，每帧只画暗格
+const FOG_CELL = 100;
+const FOG_COLS = Math.ceil(WORLD_W / FOG_CELL);
+const FOG_ROWS = Math.ceil(WORLD_H / FOG_CELL);
+let fogGrid = null;
+let fogTimer = 0;
+
+function updateFog(dt){
+  fogTimer -= dt;
+  if (fogTimer > 0) return;
+  fogTimer = 0.5;
+  if (!fogGrid) fogGrid = new Uint8Array(FOG_COLS * FOG_ROWS);
+  fogGrid.fill(0);
+  for (const u of units){
+    if (u.team !== PLAYER || u.dead) continue;
+    const r = u.isTower ? 520 : 175;
+    const c0 = Math.max(0, Math.floor((u.x - r) / FOG_CELL));
+    const c1 = Math.min(FOG_COLS - 1, Math.floor((u.x + r) / FOG_CELL));
+    const r0 = Math.max(0, Math.floor((u.y - r) / FOG_CELL));
+    const r1 = Math.min(FOG_ROWS - 1, Math.floor((u.y + r) / FOG_CELL));
+    for (let cy = r0; cy <= r1; cy++){
+      for (let cx = c0; cx <= c1; cx++){
+        const px = cx * FOG_CELL + FOG_CELL / 2;
+        const py = cy * FOG_CELL + FOG_CELL / 2;
+        if (Math.hypot(px - u.x, py - u.y) < r) fogGrid[cy * FOG_COLS + cx] = 1;
+      }
+    }
+  }
+}
+
 function drawFog(){
-  return;
+  if (!fogGrid) return;
+  ctx.save();
+  ctx.scale(camZoom, camZoom);
+  ctx.translate(-camX, -camY);
+  ctx.fillStyle = 'rgba(4,6,10,.78)';
+  for (let cy = 0; cy < FOG_ROWS; cy++){
+    for (let cx = 0; cx < FOG_COLS; cx++){
+      if (fogGrid[cy * FOG_COLS + cx]) continue;
+      ctx.fillRect(cx * FOG_CELL, cy * FOG_CELL, FOG_CELL, FOG_CELL);
+    }
+  }
+  ctx.restore();
 }
 
 function broadcast(text, kind){
@@ -2802,12 +2841,15 @@ function draw(){
   drawFlags();
   ctx.restore();
 
+  drawFog();
+
   // 单位
   ctx.save();
   ctx.scale(camZoom, camZoom);
   ctx.translate(-camX, -camY);
   for (const u of units){
     if (u.dead) continue;
+    if (u.team === ENEMY && !isVisible(u)) continue;
     drawUnit(u);
   }
   drawEffects();
@@ -3180,20 +3222,23 @@ function drawLobby(){
   }
 
   // ---- 开始作战 ----
-  if (net.conn && net.conn.open){
+  {
     const sr = lobbyStartRect();
+    const canStart = !!(net.conn && net.conn.open);
     const shv = mouseX >= sr.x && mouseX <= sr.x + sr.w && mouseY >= sr.y && mouseY <= sr.y + sr.h;
     ctx.beginPath();
     ctx.roundRect(sr.x, sr.y, sr.w, sr.h, 6);
-    ctx.fillStyle = shv ? 'rgba(40,100,70,.95)' : 'rgba(24,54,40,.9)';
+    ctx.fillStyle = canStart
+      ? (shv ? 'rgba(40,100,70,.95)' : 'rgba(24,54,40,.9)')
+      : 'rgba(26,30,38,.85)';
     ctx.fill();
-    ctx.strokeStyle = 'rgba(125,255,184,.6)';
+    ctx.strokeStyle = canStart ? 'rgba(125,255,184,.6)' : 'rgba(110,140,170,.3)';
     ctx.lineWidth = 1.5;
     ctx.stroke();
     ctx.textAlign = 'center';
-    ctx.fillStyle = '#8dffc0';
+    ctx.fillStyle = canStart ? '#8dffc0' : 'rgba(150,180,210,.45)';
     ctx.font = 'bold ' + (compact ? 15 : 17) + 'px system-ui, "Microsoft YaHei", sans-serif';
-    ctx.fillText('开始作战', sr.x + sr.w / 2, sr.y + sr.h / 2 + 6);
+    ctx.fillText(canStart ? '开始作战' : '先连上对手', sr.x + sr.w / 2, sr.y + sr.h / 2 + 6);
   }
 
   // ---- 说明 ----
