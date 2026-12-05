@@ -197,8 +197,8 @@ function resize(){
   DPR = dpr;
   W = window.innerWidth;
   H = window.innerHeight;
-  // 视野高度统一成 800 世界单位：手机和平板看到的高度一样，只是整体更小
-  camZoom = Math.max(0.32, Math.min(2.2, H / 800));
+  // 视野：高度至少 800，宽度最多约 1200（半张地图）
+  camZoom = Math.max(H / 800, W / 1200);
   cvs.width = Math.round(W * dpr);
   cvs.height = Math.round(H * dpr);
   cvs.style.width = W + 'px';
@@ -236,7 +236,7 @@ let intelTimer = 0;           // 局势检查间隔
 let lastIntel = '';           // 上一次播报的类型
 let lastIntelAt = -99;        // 上一次播报的时间
 const TITLE = { name: '魏彦吾模拟器' };
-const GAME_VERSION = 'v2.2';
+const GAME_VERSION = 'v2.7';
 const FLAG_SPAWN_TIME = 15;   // 旗帜每 15 秒产一个单位
 const CAPTURE_SPEED = 30;     // 每秒占领进度
 const FLAG_COUNT = 10;        // 旗帜数量
@@ -2128,6 +2128,11 @@ function drawUnit(u){
         ctx.save();
         ctx.translate(u.x, u.y);
         ctx.rotate(u.facing + Math.PI / 2);
+        // 先铺一层实心车体底，挡住地面纹理，不然地面会透上来
+        ctx.fillStyle = '#151b24';
+        ctx.beginPath();
+        ctx.roundRect(-62, -62, 124, 124, 14);
+        ctx.fill();
         ctx.globalCompositeOperation = 'multiply';
         ctx.drawImage(IMG.base, 0, 0, 1400, 1400, -66, -66, 132, 132);
         ctx.restore();
@@ -2495,11 +2500,14 @@ function broadcast(text, kind){
 }
 
 function titleLayout(){
+  const compact = H < 560;
   const px = W * 0.60;
-  const pw = W * 0.34;
-  const py = H * 0.07;
-  const ph = H * 0.54;
-  return { lx: W * 0.28, px, pw, py, ph, nameY: py + ph + 36, sliderY: py + ph + 64 };
+  const pw = compact ? W * 0.38 : W * 0.34;
+  const py = compact ? H * 0.05 : H * 0.07;
+  const ph = compact ? H * 0.40 : H * 0.54;
+  const gap1 = compact ? 20 : 36;
+  const gap2 = compact ? 40 : 64;
+  return { lx: W * 0.28, px, pw, py, ph, nameY: py + ph + gap1, sliderY: py + ph + gap2 };
 }
 
 function startBtnRect(){
@@ -3069,7 +3077,10 @@ function touchTap(sp){
   }
 
   const sel = selectedPlayerUnits();
-  if (sel.length){
+  // 基地是 isTower，不在 selectedPlayerUnits 里，得单独取
+  const selBase = units.filter(u => u.selected && !u.dead && u.team === PLAYER && u.isBaseTower);
+
+  if (sel.length || selBase.length){
     // 点敌人 → 攻击
     let foe = null, fd = Infinity;
     for (const u of units){
@@ -3078,14 +3089,19 @@ function touchTap(sp){
       if (d < u.r + 16 && d < fd){ fd = d; foe = u; }
     }
     if (foe){
-      sel.forEach(u => { u.target = foe; u.moveTo = null; u.mode = 'attack'; });
+      for (const u of sel){ u.target = foe; u.moveTo = null; u.mode = 'attack'; }
       return;
     }
-    // 点地面 → 移动
-    const baseTowers = sel.filter(u => u.isBaseTower);
-    for (const t of baseTowers) t.moveTo = { x: m.x, y: m.y };
-    const soldiers = sel.filter(u => !u.isTower);
-    if (soldiers.length) orderMove(soldiers, m.x, m.y);
+    // 点地面 → 基地开过去
+    for (const t of selBase){
+      if (t.speed <= 0){
+        broadcast('【提示】基地动力为 0，先升「基地动力」才能开动', 'warn');
+        continue;
+      }
+      t.moveTo = { x: m.x, y: m.y };
+    }
+    // 点地面 → 兵走过去
+    if (sel.length) orderMove(sel, m.x, m.y);
     return;
   }
 
@@ -3130,7 +3146,8 @@ cvs.addEventListener('touchstart', e => {
     const r = mmRect();
     const onMM = (sp.x >= r.x && sp.x <= r.x + r.w && sp.y >= r.y && sp.y <= r.y + r.h);
     if (!onUI && !onMM){
-      drag = { x0: sp.x + camX, y0: sp.y + camY, x1: sp.x + camX, y1: sp.y + camY };
+      const wp = toWorld(sp);
+      drag = { x0: wp.x, y0: wp.y, x1: wp.x, y1: wp.y };
     }
   }
 }, { passive: false });
@@ -3163,8 +3180,9 @@ cvs.addEventListener('touchmove', e => {
     tMode = 'drag';
   }
   if (tMode === 'drag' && drag){
-    drag.x1 = sp.x + camX;
-    drag.y1 = sp.y + camY;
+    const wp = toWorld(sp);
+    drag.x1 = wp.x;
+    drag.y1 = wp.y;
   }
 }, { passive: false });
 
@@ -3185,7 +3203,7 @@ cvs.addEventListener('touchend', e => {
   // 抬手时把最后位置补上，否则框选只到倒数第二帧
   if (e.changedTouches && e.changedTouches.length){
     const sp = tp(e.changedTouches[0]);
-    if (drag){ drag.x1 = sp.x + camX; drag.y1 = sp.y + camY; }
+    if (drag){ const wp = toWorld(sp); drag.x1 = wp.x; drag.y1 = wp.y; }
     if (tMode === 'tap') tStartSP = tStartSP || sp;
   }
 
