@@ -247,7 +247,7 @@ let intelTimer = 0;           // 局势检查间隔
 let lastIntel = '';           // 上一次播报的类型
 let lastIntelAt = -99;        // 上一次播报的时间
 const TITLE = { name: '魏彦吾模拟器' };
-const GAME_VERSION = 'v4.1';
+const GAME_VERSION = 'v4.2';
 const FLAG_SPAWN_TIME = 15;   // 旗帜每 15 秒产一个单位
 const CAPTURE_SPEED = 30;     // 每秒占领进度
 const FLAG_COUNT = 10;        // 旗帜数量
@@ -2538,6 +2538,7 @@ function coopBtnRect(){
 }
 
 function startGame(){
+  lockLandscape();
   initAudio();
   // iOS 要在点击里申请传感器权限
   if (typeof DeviceOrientationEvent !== 'undefined' &&
@@ -3218,7 +3219,16 @@ function netConnect(){
   };
 }
 
+function lockLandscape(){
+  try {
+    if (screen.orientation && screen.orientation.lock){
+      screen.orientation.lock('landscape').catch(() => {});
+    }
+  } catch (e) {}
+}
+
 function enterLobby(){
+  lockLandscape();
   gameState = 'lobby';
   netConnect();
 }
@@ -3300,6 +3310,8 @@ function tp(t){
 }
 
 function lobbyTap(sp){
+  net.error = 'tap ' + Math.round(sp.x) + ',' + Math.round(sp.y);
+  console.log('lobbyTap', sp);
   // 返回
   const br = lobbyBackRect();
   if (sp.x >= br.x && sp.x <= br.x + br.w && sp.y >= br.y && sp.y <= br.y + br.h){
