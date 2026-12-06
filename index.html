@@ -257,7 +257,7 @@ let intelTimer = 0;           // 局势检查间隔
 let lastIntel = '';           // 上一次播报的类型
 let lastIntelAt = -99;        // 上一次播报的时间
 const TITLE = { name: '魏彦吾模拟器' };
-const GAME_VERSION = 'v5.9';
+const GAME_VERSION = 'v6.1';
 const FLAG_SPAWN_TIME = 15;   // 旗帜每 15 秒产一个单位
 const CAPTURE_SPEED = 30;     // 每秒占领进度
 const FLAG_COUNT = 10;        // 旗帜数量
@@ -2806,6 +2806,7 @@ function drawBroadcasts(){
 }
 
 function draw(){
+  layoutInputs();
   // 竖屏不给玩，提示横过来
   if (H > W * 1.05){
     ctx.fillStyle = '#05090f';
@@ -2823,7 +2824,7 @@ function draw(){
   }
 
   if (gameState === 'title'){ drawTitle(); return; }
-  if (gameState === 'lobby'){ drawLobby(); layoutInputs(); return; }
+  if (gameState === 'lobby'){ drawLobby(); return; }
 
   ctx.fillStyle = '#0d1117';
   ctx.fillRect(0, 0, W, H);
@@ -3221,25 +3222,7 @@ function drawLobby(){
     ctx.fillText(net.error, mr.x, mr.y + mr.h + 24);
   }
 
-  // ---- 开始作战 ----
-  {
-    const sr = lobbyStartRect();
-    const canStart = !!(net.conn && net.conn.open);
-    const shv = mouseX >= sr.x && mouseX <= sr.x + sr.w && mouseY >= sr.y && mouseY <= sr.y + sr.h;
-    ctx.beginPath();
-    ctx.roundRect(sr.x, sr.y, sr.w, sr.h, 6);
-    ctx.fillStyle = canStart
-      ? (shv ? 'rgba(40,100,70,.95)' : 'rgba(24,54,40,.9)')
-      : 'rgba(26,30,38,.85)';
-    ctx.fill();
-    ctx.strokeStyle = canStart ? 'rgba(125,255,184,.6)' : 'rgba(110,140,170,.3)';
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-    ctx.textAlign = 'center';
-    ctx.fillStyle = canStart ? '#8dffc0' : 'rgba(150,180,210,.45)';
-    ctx.font = 'bold ' + (compact ? 15 : 17) + 'px system-ui, "Microsoft YaHei", sans-serif';
-    ctx.fillText(canStart ? '开始作战' : '先连上对手', sr.x + sr.w / 2, sr.y + sr.h / 2 + 6);
-  }
+  // （开始作战按钮是 HTML 元素，画在 canvas 外层，这里不再重复绘制）
 
   // ---- 说明 ----
   const tips = [
@@ -3310,6 +3293,7 @@ function lobbyTap(sp){
 // ---------------- 原生输入框（手机上才弹得出键盘） ----------------
 let nameInputEl = null;
 let targetInputEl = null;
+let startBtnEl = null;
 
 function makeInput(placeholder, maxLen){
   const el = document.createElement('input');
@@ -3335,6 +3319,15 @@ function makeInput(placeholder, maxLen){
 
 function layoutInputs(){
   const compact = H < 560;
+
+  // 不在大厅就把所有覆盖层彻底藏掉（不管什么状态）
+  if (gameState !== 'lobby'){
+    if (nameInputEl) nameInputEl.style.display = 'none';
+    if (targetInputEl) targetInputEl.style.display = 'none';
+    if (startBtnEl) startBtnEl.style.display = 'none';
+    return;
+  }
+
   if (!nameInputEl){
     nameInputEl = makeInput('你的呼号', 12);
     targetInputEl = makeInput('wywxxxx', 12);
@@ -3349,12 +3342,45 @@ function layoutInputs(){
     targetInputEl.addEventListener('keydown', (e) => {
       if (e.key === 'Enter'){ e.preventDefault(); targetInputEl.blur(); netJoin(net.target); }
     });
+
+    // 开始作战：用真的 HTML 按钮，canvas 上画的那个点不中
+    startBtnEl = document.createElement('button');
+    startBtnEl.textContent = '开始作战';
+    startBtnEl.style.position = 'fixed';
+    startBtnEl.style.boxSizing = 'border-box';
+    startBtnEl.style.border = '1.5px solid rgba(125,255,184,.6)';
+    startBtnEl.style.borderRadius = '6px';
+    startBtnEl.style.background = 'rgba(24,54,40,.95)';
+    startBtnEl.style.color = '#8dffc0';
+    startBtnEl.style.fontFamily = 'system-ui, "Microsoft YaHei", sans-serif';
+    startBtnEl.style.fontWeight = 'bold';
+    startBtnEl.style.cursor = 'pointer';
+    startBtnEl.style.zIndex = '21';
+    startBtnEl.style.display = 'none';
+    startBtnEl.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (!net.conn || !net.conn.open){
+        net.error = '还没连上对手';
+        return;
+      }
+      try {
+        startGame();
+      } catch (err){
+        net.error = '开局失败：' + (err && err.message ? err.message : err);
+        console.error(err);
+      }
+    });
+    document.body.appendChild(startBtnEl);
   }
 
   const show = (gameState === 'lobby');
   nameInputEl.style.display = show ? 'block' : 'none';
   targetInputEl.style.display = show ? 'block' : 'none';
-  if (!show) return;
+  if (!show){
+    if (startBtnEl) startBtnEl.style.display = 'none';
+    return;
+  }
 
   const nr = lobbyNameRect();
   const tr = lobbyTargetRect();
@@ -3374,6 +3400,18 @@ function layoutInputs(){
 
   if (nameInputEl.value !== net.name) nameInputEl.value = net.name;
   if (targetInputEl.value !== net.target) targetInputEl.value = net.target;
+
+  // 开始作战按钮
+  const sr = lobbyStartRect();
+  const canStart = !!(net.conn && net.conn.open);
+  startBtnEl.style.left = sr.x + 'px';
+  startBtnEl.style.top = sr.y + 'px';
+  startBtnEl.style.width = sr.w + 'px';
+  startBtnEl.style.height = sr.h + 'px';
+  startBtnEl.style.fontSize = (compact ? 15 : 17) + 'px';
+  startBtnEl.style.display = 'block';
+  startBtnEl.style.opacity = canStart ? '1' : '0.45';
+  startBtnEl.textContent = canStart ? '开始作战' : '先连上对手';
 }
 
 function enterLobby(){
